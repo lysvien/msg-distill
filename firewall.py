@@ -344,6 +344,8 @@ def load_config() -> dict[str, Any]:
         return save_config(default_config())
     defaults = default_config()
     merged = {**defaults, **raw}
+    if "digest_time" in raw and "digest_times" not in raw:
+        merged.pop("digest_times", None)
     return _normalize_config(merged)
 
 
@@ -1235,7 +1237,7 @@ def _render_digest_html(
     else:
         parts.append("<p style='color:#6b7280;font-size:14px;'>今日无三级高风险或强制事项。</p>")
 
-    parts.append("<h3 style='color:#1d4ed8;border-bottom:2px solid #bfdbfe;padding-bottom:4px;'>【二级 · 去情绪待办与通知】</h3>")
+    parts.append("<h3 style='color:#1d4ed8;border-bottom:2px solid #bfdbfe;padding-bottom:4px;'>【二级 · 待办与通知】</h3>")
     if tier_2:
         parts.append("<ul style='padding-left:20px;'>")
         for item in tier_2:

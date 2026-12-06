@@ -1175,5 +1175,24 @@ class FirewallTests(unittest.TestCase):
         self.assertIsNotNone(firewall.scheduler.get_job(f"{firewall.DAILY_DIGEST_JOB_ID}_1"))
         self.assertIsNotNone(firewall.scheduler.get_job(f"{firewall.DAILY_DIGEST_JOB_ID}_2"))
 
+    def test_legacy_single_digest_time_config_and_clean_heading(self):
+        cfg_path = firewall.get_config_path()
+        cfg_path.write_text(json.dumps({"digest_time": "21:00"}), encoding="utf-8")
+
+        loaded = firewall.load_config()
+        self.assertEqual(loaded["digest_time"], "21:00")
+        self.assertEqual(loaded["digest_times"], ["21:00"])
+
+        firewall.reschedule_daily_digest(loaded["digest_times"])
+        self.assertIsNotNone(firewall.scheduler.get_job(firewall.DAILY_DIGEST_JOB_ID))
+        self.assertIsNone(firewall.scheduler.get_job(f"{firewall.DAILY_DIGEST_JOB_ID}_1"))
+
+        html_out = firewall._render_digest_html(
+            "2026-12-06", 1, [], [{"group_name": "测试群", "sender": "张三", "line": "明天交表"}], [], []
+        )
+        self.assertIn("【二级 · 待办与通知】", html_out)
+        self.assertNotIn("去情绪", html_out)
+
+
 if __name__ == "__main__":
     unittest.main()
