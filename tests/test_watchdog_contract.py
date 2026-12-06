@@ -177,6 +177,33 @@ class WatchdogContractTests(unittest.TestCase):
                 if sup.poll() is None:
                     sup.terminate()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows wscript.exe 0-arg launch test runs on Windows")
+    def test_windows_run_hidden_vbs_works_with_zero_args(self):
+        """run_hidden.vbs must launch sibling watchdog_collector.ps1 even with 0 CLI arguments."""
+        with tempfile.TemporaryDirectory(prefix="msg_distill_vbs_") as tmp:
+            tmp_dir = Path(tmp)
+            vbs_copy = tmp_dir / "run_hidden.vbs"
+            vbs_copy.write_bytes((REPO_DIR / "deploy" / "run_hidden.vbs").read_bytes())
+            marker = tmp_dir / "marker.txt"
+            dummy_wd = tmp_dir / "watchdog_collector.ps1"
+            dummy_wd.write_text(
+                f"Set-Content -Path '{marker}' -Value 'ok' -NoNewline -Encoding UTF8\n",
+                encoding="utf-8-sig",
+            )
+            res = subprocess.run(
+                ["wscript.exe", "//B", "//Nologo", str(vbs_copy)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"wscript failed: {res.stderr}")
+            deadline = time.time() + 10
+            while not marker.exists() and time.time() < deadline:
+                time.sleep(0.2)
+            self.assertTrue(marker.exists(), "run_hidden.vbs with 0 args did not launch sibling watchdog_collector.ps1")
+            self.assertEqual(marker.read_text(encoding="utf-8-sig").strip(), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
