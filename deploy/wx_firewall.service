@@ -1,0 +1,19 @@
+[Unit]
+Description=MsgDistill Read-Only WeChat Group Firewall
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/wx_firewall
+EnvironmentFile=/opt/wx_firewall/.env
+# Ensure WX_FW_PORT is set in /opt/wx_firewall/.env
+ExecStart=/opt/wx_firewall/venv/bin/uvicorn firewall:app --host 127.0.0.1 --port ${WX_FW_PORT} --workers 1
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
