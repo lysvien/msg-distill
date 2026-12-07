@@ -1312,6 +1312,66 @@ class FirewallTests(unittest.TestCase):
         )
         self.assertEqual(res_bad.status_code, 422)
 
+    def test_vip_senders_matches_exact_sender_id_and_keyword_fallback(self):
+        res_cfg = self.client.post(
+            "/api/config",
+            headers={"x-admin-token": self.admin_token},
+            json={"vip_senders": ["wxid_teacher_demo01", "CustomTeacherID", "老师"]},
+        )
+        self.assertEqual(res_cfg.status_code, 200)
+
+        payload = [
+            {
+                "group_name": "示例群",
+                "group_id": "demo@chatroom",
+                "sender": "折耳根",
+                "sender_id": "wxid_teacher_demo01",
+                "msg_type": "text",
+                "content": "消息A",
+                "ts": "2026-12-07 10:00:01",
+            },
+            {
+                "group_name": "示例群",
+                "group_id": "demo@chatroom",
+                "sender": "盛世中华",
+                "sender_id": "customteacherid",
+                "msg_type": "text",
+                "content": "消息B",
+                "ts": "2026-12-07 10:00:02",
+            },
+            {
+                "group_name": "示例群",
+                "group_id": "demo@chatroom",
+                "sender": "新来的物理老师",
+                "sender_id": "wxid_other999",
+                "msg_type": "text",
+                "content": "消息C",
+                "ts": "2026-12-07 10:00:03",
+            },
+            {
+                "group_name": "示例群",
+                "group_id": "demo@chatroom",
+                "sender": "普通同学",
+                "sender_id": "wxid_teacher_demo01_extra",
+                "msg_type": "text",
+                "content": "消息D",
+                "ts": "2026-12-07 10:00:04",
+            },
+        ]
+        res_ing = self.client.post("/ingest", json=payload, headers={"x-token": self.token})
+        self.assertEqual(res_ing.status_code, 200)
+        self.assertEqual(res_ing.json()["inserted"], 4)
+
+        with sqlite3.connect(firewall.get_db_path()) as conn:
+            rows = conn.execute(
+                "SELECT content, is_vip, never_drop FROM messages ORDER BY id ASC"
+            ).fetchall()
+        by_content = {r[0]: (r[1], r[2]) for r in rows}
+        self.assertEqual(by_content["消息A"], (1, 1))
+        self.assertEqual(by_content["消息B"], (1, 1))
+        self.assertEqual(by_content["消息C"], (1, 1))
+        self.assertEqual(by_content["消息D"], (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

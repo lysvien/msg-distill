@@ -2228,6 +2228,21 @@ def system_status(_admin: str = Depends(verify_admin)) -> JSONResponse:
     return JSONResponse(content=st, headers={"Cache-Control": "no-store"})
 
 
+def _matches_vip_sender(sender: str, sender_id: str, vip_rules: list[str]) -> bool:
+    """Match VIP sender by exact case-insensitive sender_id or display-name keyword fallback."""
+    sid_lower = sender_id.strip().lower()
+    sender_lower = sender.lower()
+    for rule in vip_rules:
+        r = rule.strip().lower()
+        if not r:
+            continue
+        if sid_lower and sid_lower == r:
+            return True
+        if sender_lower and r in sender_lower:
+            return True
+    return False
+
+
 @app.post("/ingest")
 def ingest_messages(
     items: list[IngestMessage],
@@ -2289,10 +2304,9 @@ def ingest_messages(
                 )
                 msg_hash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()
 
-            sender_lower = item.sender.lower()
             content_lower = item.content.lower()
 
-            is_vip = 1 if any(vip in sender_lower for vip in vip_senders) else 0
+            is_vip = 1 if _matches_vip_sender(item.sender, sender_id_clean, vip_senders) else 0
             is_non_text = (
                 1
                 if (
@@ -2653,7 +2667,7 @@ def admin_page(
     <label for="watched_groups">监控群（推荐填稳定 @chatroom ID，也兼容精确群名）</label>
     <textarea id="watched_groups">{html.escape(watched_text)}</textarea>
 
-    <label for="vip_senders">关键人白名单（vip_senders）</label>
+    <label for="vip_senders">关键人白名单（vip_senders，支持微信 ID 精确匹配与称呼关键词兜底）</label>
     <textarea id="vip_senders">{html.escape(vip_text)}</textarea>
 
     <label for="high_risk_kw">高风险留证关键词（high_risk_kw）</label>
