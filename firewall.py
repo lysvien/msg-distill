@@ -153,6 +153,12 @@ ADMIN_COOKIE_NAME = "wx_fw_admin_session"
 MAX_INGEST_BATCH_SIZE = 200
 MAX_CONTENT_LENGTH = 20000
 DEFAULT_DIGEST_TIMES = ["11:50", "17:50", "22:00"]
+DEFAULT_WATCHDOG_QUIET_HOURS = "23:00-08:30"
+
+
+def _get_watchdog_quiet_hours() -> str:
+    raw = os.getenv("WATCHDOG_QUIET_HOURS")
+    return DEFAULT_WATCHDOG_QUIET_HOURS if raw is None else raw.strip()
 
 
 def get_data_dir() -> Path:
@@ -220,6 +226,7 @@ def default_config() -> dict[str, Any]:
         "off_peak_only": _parse_bool(os.getenv("OFF_PEAK_ONLY"), True),
         "peak_windows": list(DEFAULT_PEAK_WINDOWS),
         "peak_weekdays_only": True,
+        "watchdog_quiet_hours": _split_csv_list(_get_watchdog_quiet_hours()),
         "user_email": os.getenv("USER_EMAIL", "").strip(),
         "dida_email": os.getenv("DIDA_EMAIL", "").strip(),
     }
@@ -250,6 +257,17 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
                 f"Invalid peak window '{win}'; expected HH:MM-HH:MM (e.g. 09:00-12:00)"
             )
 
+    watchdog_quiet_hours = _split_csv_list(
+        raw["watchdog_quiet_hours"]
+        if "watchdog_quiet_hours" in raw and raw["watchdog_quiet_hours"] is not None
+        else defaults["watchdog_quiet_hours"]
+    )
+    for win in watchdog_quiet_hours:
+        if not PEAK_WINDOW_RE.match(win):
+            raise ValueError(
+                f"Invalid watchdog_quiet_hours window '{win}'; expected HH:MM-HH:MM (e.g. 23:00-08:30)"
+            )
+
     return {
         "watched_groups": _split_csv_list(
             raw["watched_groups"] if "watched_groups" in raw else defaults["watched_groups"]
@@ -272,6 +290,7 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
         "peak_weekdays_only": _parse_bool(
             raw.get("peak_weekdays_only"), defaults["peak_weekdays_only"]
         ),
+        "watchdog_quiet_hours": watchdog_quiet_hours,
         "user_email": str(raw.get("user_email", defaults["user_email"]) or "").strip(),
         "dida_email": str(raw.get("dida_email", defaults["dida_email"]) or "").strip(),
     }
@@ -1835,18 +1854,14 @@ def _get_watchdog_repeat_sec() -> int:
     return 0 if val <= 0 else max(300, val)
 
 
-def _get_watchdog_quiet_hours() -> str:
-    raw = os.getenv("WATCHDOG_QUIET_HOURS")
-    return "23:00-08:30" if raw is None else raw.strip()
-
-
-def _is_in_quiet_hours(dt: datetime, quiet_window: str) -> bool:
+def _is_in_quiet_hours(dt: datetime, quiet_window: Union[str, list[str]]) -> bool:
     """Return True when Asia/Shanghai time falls inside any configured quiet window."""
-    if not quiet_window:
+    windows = _split_csv_list(quiet_window)
+    if not windows:
         return False
     current = dt.replace(tzinfo=SHANGHAI_TZ) if dt.tzinfo is None else dt.astimezone(SHANGHAI_TZ)
     cur_min = current.hour * 60 + current.minute
-    for win in _split_csv_list(quiet_window):
+    for win in windows:
         match = PEAK_WINDOW_RE.match(win)
         if not match:
             continue
@@ -1873,8 +1888,6 @@ def check_collector_watchdog(now: Optional[datetime] = None) -> dict[str, Any]:
     current_dt = now or now_shanghai()
     timeout_sec = _get_heartbeat_timeout_sec()
     repeat_sec = _get_watchdog_repeat_sec()
-    quiet_hours = _get_watchdog_quiet_hours()
-    in_quiet = _is_in_quiet_hours(current_dt, quiet_hours)
 
     last_hb_raw = _get_state("last_heartbeat_at")
     if not last_hb_raw:
@@ -1890,6 +1903,8 @@ def check_collector_watchdog(now: Optional[datetime] = None) -> dict[str, Any]:
     age_sec = (current_dt - last_hb_dt).total_seconds()
     alerted_raw = _get_state("watchdog_alerted_at")
     cfg = load_config()
+    quiet_hours = cfg.get("watchdog_quiet_hours", [])
+    in_quiet = _is_in_quiet_hours(current_dt, quiet_hours)
     user_email = cfg.get("user_email", "").strip()
 
     if age_sec > timeout_sec:
@@ -2078,6 +2093,7 @@ class ConfigUpdate(BaseModel):
     off_peak_only: Optional[bool] = None
     peak_windows: Optional[Union[list[str], str]] = None
     peak_weekdays_only: Optional[bool] = None
+    watchdog_quiet_hours: Optional[Union[list[str], str]] = None
     user_email: Optional[str] = None
     dida_email: Optional[str] = None
 
@@ -2568,6 +2584,7 @@ def admin_page(
     urgent_text = "\n".join(cfg["urgent_kw"])
     digest_times_text = ", ".join(cfg.get("digest_times") or [cfg["digest_time"]])
     peak_windows_text = ", ".join(cfg["peak_windows"])
+    quiet_hours_text = ", ".join(cfg.get("watchdog_quiet_hours", []))
     off_peak_checked = "checked" if cfg["off_peak_only"] else ""
     weekdays_checked = "checked" if cfg["peak_weekdays_only"] else ""
     window_badge = (
@@ -2660,6 +2677,9 @@ def admin_page(
     <label for="peak_windows">高峰避让时段（peak_windows，北京时间 HH:MM-HH:MM）</label>
     <input id="peak_windows" type="text" value="{html.escape(peak_windows_text)}" placeholder="09:00-12:00, 14:00-18:00">
 
+    <label for="watchdog_quiet_hours">离线告警免打扰时段（watchdog_quiet_hours，北京时间 HH:MM-HH:MM，留空关闭）</label>
+    <input id="watchdog_quiet_hours" type="text" value="{html.escape(quiet_hours_text)}" placeholder="23:00-08:30">
+
     <label for="user_email">日报接收邮箱（user_email）</label>
     <input id="user_email" type="email" value="{html.escape(cfg['user_email'])}" placeholder="you@example.com">
 
@@ -2697,6 +2717,7 @@ def admin_page(
           off_peak_only: document.getElementById("off_peak_only").checked,
           peak_weekdays_only: document.getElementById("peak_weekdays_only").checked,
           peak_windows: document.getElementById("peak_windows").value,
+          watchdog_quiet_hours: document.getElementById("watchdog_quiet_hours").value.trim(),
           user_email: document.getElementById("user_email").value.trim(),
           dida_email: document.getElementById("dida_email").value.trim()
         }};

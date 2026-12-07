@@ -1262,6 +1262,56 @@ class FirewallTests(unittest.TestCase):
             self.assertEqual(len(FakeSMTPSSL.sent_messages), 1)
             self.assertIsNone(firewall._get_state("watchdog_alerted_at"))
 
+    @patch("firewall.smtplib.SMTP_SSL", FakeSMTPSSL)
+    def test_admin_ui_and_api_config_watchdog_quiet_hours(self):
+        from datetime import timedelta
+
+        login_res = self.client.post("/admin/login", json={"token": self.admin_token})
+        self.assertEqual(login_res.status_code, 200)
+
+        page = self.client.get("/admin")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('id="watchdog_quiet_hours"', page.text)
+        self.assertIn("23:00-08:30", page.text)
+
+        # Update quiet hours to 22:00-09:00 via API -> 22:25 offline check stays silent
+        res_upd = self.client.post(
+            "/api/config",
+            headers={"x-admin-token": self.admin_token},
+            json={"watchdog_quiet_hours": "22:00-09:00"},
+        )
+        self.assertEqual(res_upd.status_code, 200)
+        self.assertEqual(res_upd.json()["config"]["watchdog_quiet_hours"], ["22:00-09:00"])
+
+        t_hb = datetime(2026, 12, 2, 22, 0, tzinfo=firewall.SHANGHAI_TZ)
+        with patch("firewall.now_shanghai", return_value=t_hb):
+            self.client.post("/api/heartbeat", json={"status": "ok"}, headers={"x-token": self.token})
+        wd_sil = firewall.check_collector_watchdog(now=t_hb + timedelta(minutes=25))
+        self.assertEqual(wd_sil["status"], "offline_quiet_hours")
+        self.assertEqual(len(FakeSMTPSSL.sent_messages), 0)
+
+        # Clear quiet hours with "" -> disables quiet hours and alerts immediately at 23:40
+        res_clr = self.client.post(
+            "/api/config",
+            headers={"x-admin-token": self.admin_token},
+            json={"watchdog_quiet_hours": ""},
+        )
+        self.assertEqual(res_clr.status_code, 200)
+        self.assertEqual(res_clr.json()["config"]["watchdog_quiet_hours"], [])
+
+        wd_alert = firewall.check_collector_watchdog(now=datetime(2026, 12, 2, 23, 40, tzinfo=firewall.SHANGHAI_TZ))
+        self.assertEqual(wd_alert["status"], "offline_alerted")
+        self.assertTrue(wd_alert["alert_sent"])
+        self.assertEqual(len(FakeSMTPSSL.sent_messages), 1)
+
+        # Invalid window rejected with 422
+        res_bad = self.client.post(
+            "/api/config",
+            headers={"x-admin-token": self.admin_token},
+            json={"watchdog_quiet_hours": "25:99-08:00"},
+        )
+        self.assertEqual(res_bad.status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main()
