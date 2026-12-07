@@ -140,11 +140,11 @@
 
 ## 装完之后，你的每一天长这样
 
-1. **白天（彻底护心流）**：把低质量群在手机里永久**免打扰 + 折叠**，一整天不用点开。只有命中`关键人 / 单独@我 / @所有人 + 紧急词（如“今天/今晚/点前/立刻”等）`的三级急事，系统才会结合近 30 分钟上下文二次核验，确认含当天或数小时内硬截止时才破例发一封标红紧急邮件叫醒你。
+1. **白天（彻底护心流）**：把低质量群在手机里永久**免打扰 + 折叠**，一整天不用点开。只有命中`关键人 / 单独@我 + 紧急词（如“今天/今晚/点前/立刻”等）`的三级急事，系统才会结合近 30 分钟上下文二次核验，确认含当天或数小时内硬截止时才破例发一封标红紧急邮件叫醒你。
 
-2. **每晚 22:00（5 折错峰出日报）**：趁 DeepSeek 错峰低价时段批量脱水，邮箱躺着一封剥离了所有 `[微笑]`、感叹号、阴阳怪气与施压语气的冷淡日报；二、三级待办已通过邮件直通**滴答清单收集箱**，自动识别截止日期。
+2. **按窗口出日报（5 折错峰）**：可通过 `/admin` 配置每日单次（如 `21:00`）或多段自然断点窗口（默认 `11:50, 17:50, 22:00`），趁 DeepSeek 错峰低价时段批量脱水，邮箱躺着一封剥离了所有 `[微笑]`、感叹号、阴阳怪气与施压语气的冷淡日报（若窗口内无新消息会自动跳过）；二、三级待办通过邮件直通**滴答清单收集箱**。
 
-3. **随时热改（浏览器 10 秒搞定）**：打开 `/admin` 并使用 `ADMIN_TOKEN` 登录（服务端已禁用 URL Query Token，改为 `HttpOnly + SameSite=Strict` Cookie 会话），想加新群、把某人拉进白名单、补充高风险词或调三段式汇总窗口，点一下保存立刻生效，不用重启服务（若服务端仅绑定 `127.0.0.1` 走 SSH 隧道，可在电脑浏览器直接打开 `http://127.0.0.1:<本地端口>/admin`；如需手机随时访问，建议套一层反向代理 + HTTPS）。
+3. **随时热改（浏览器 10 秒搞定）**：打开 `http://127.0.0.1:<LOCAL_PORT>/admin` 并使用 `ADMIN_TOKEN` 登录（`HttpOnly + SameSite=Strict` Cookie 会话），可热改监控群（`@chatroom` ID）、关键人白名单（支持微信 `wxid` 精确匹配 + 称呼关键词兜底）、高风险/紧急关键词、汇总窗口（`digest_times`）以及**离线告警免打扰时段（`watchdog_quiet_hours`）**，点「保存并生效」立即生效，无需重启服务。
 
 ## 三个灵魂拷问，先交底再上车
 
@@ -152,7 +152,7 @@
 
 **底线不交给大模型自觉，全靠代码层硬卡死。**
 
-* 白名单关键人（`vip_senders`）、所有非纯文本消息（`[图片]` / `[文件]` / `[聊天记录]` / `[小程序]`）以及**单独 `@我`**，入库时直接打死 `never_drop=1`。就算模型把它们丢进了垃圾桶，代码也会强行捞回放进“硬底线兜底区”。
+* 白名单关键人（`vip_senders`，支持 `sender_id` 精确匹配与显示名关键词兜底）、所有非纯文本消息（`[图片]` / `[文件]` / `[聊天记录]` / `[小程序]`）以及**单独 `@我`**，入库时直接打死 `never_drop=1`。就算模型把它们丢进了垃圾桶，代码也会强行捞回放进“硬底线兜底区”。
 
 * 同时精准区分**单独 `@我`**与高频滥用的**`@所有人`**——后者不会触发硬兜底，群发废话和半夜鸡汤照删不误。
 
@@ -160,99 +160,315 @@
 
 * **物理级只读**：整个代码库里**连发消息的接口都没写**，绝不自动回复，绝不因为模型幻觉在群里留下把柄。
 
-* **无 DLL 注入、不碰高风险协议端**：Windows 采集端只把本地数据库快照复制到临时目录解密读取，读完立刻销毁，绝不写入原库目录；且通过 `start_collector.ps1` 自动拉起隐藏的**加密 SSH 隧道**推送数据，云端连公网端口都不用暴露。
+* **无 DLL 注入、不碰高风险协议端**：Windows 采集端只把本地数据库快照复制到临时目录解密读取，读完立刻销毁，绝不写入原库目录；且通过加密 SSH 隧道（`-L <LOCAL_PORT>:127.0.0.1:<PORT>`）转发流量，云端服务只绑定 `127.0.0.1`，公网零端口暴露。
 
-* **如实说边界**：采集端依赖 Windows 桌面端登录同步，电脑关机期间不会实时拉取（手机端保留微信原生“免打扰群仍提醒 `@我`”兜底白昼急事）；**每次启动 `start_collector.ps1` 后会自动从上次同步断点补齐漏掉的消息**（如需无感运行，可自行将其加入 Windows 计划任务实现开机自启）。
+* **如实说边界**：采集端依赖 Windows 桌面端微信登录并将消息落盘同步，**只开机不登录电脑微信时不会采集到新消息**（建议在 PC 微信开启开机自启与自动登录；手机端保留原生“免打扰群仍提醒 `@我`”兜底白昼急事）。每次电脑开机并登录微信后，采集端会自动从游标断点补齐离线期间同步下来的消息；后台通过 Windows 计划任务 + `wscript.exe` 调用 `deploy/run_hidden.vbs` 静默运行，零黑框闪窗；云端 Watchdog 默认 `20 分钟`判离线、**每次掉线仅发 1 封离线 + 1 封恢复**，并在 `23:00-08:30` 免打扰。
 
 ### 3. 为什么能塞进吃灰小鸡，还几乎零成本？
 
 * **常驻内存 `< 50 MiB`**：`firewall.py` 故意把 `OpenAI` + `httpx` 客户端关在短生命周期子进程里按需拉起、用完即放，主进程不常驻重型 SDK，1G / 2G 吃灰 VPS 随便塞。
 
-* **钱包无感**：默认走 DeepSeek（国内直连免代理，也支持 `.env` 一键切 Gemini 或任意 OpenAI 兼容接口），内置 `OFF_PEAK_ONLY=true` 门禁避开工作日高峰（`09:00-12:00`、`14:00-18:00`），每晚一次批量脱水，一个月成本几乎可以忽略不计。
+* **钱包无感**：默认走 DeepSeek（国内直连免代理，也支持 `.env` 一键切 Gemini 或任意 OpenAI 兼容接口），内置 `OFF_PEAK_ONLY=true` 门禁避开工作日高峰（`09:00-12:00`、`14:00-18:00`），每晚一次或错峰批量脱水，成本极低。
 
 ## 目录一览
 
 | 文件 | 作用 |
 | ----- | ----- |
-| `firewall.py` | 云端单文件防火墙（FastAPI + SQLite + APScheduler + SMTP + `/admin` 热配置页） |
-| `collector.py` | Windows 本地只读增量采集端（临时目录 WAL 帧合并 + zstd 解压 + 自动拉取云端群名单） |
-| `start_collector.ps1` | Windows 一键启动脚本（自动维护加密 SSH 隧道 + 等待回填稳定 + 60 秒增量轮询） |
+| `firewall.py` | 云端单文件防火墙（FastAPI + SQLite + APScheduler + SMTP + `/admin` 热配置页 + Watchdog） |
+| `collector.py` | Windows 本地只读增量采集端（临时目录 WAL 合并 + 解密 + 重叠窗口去重 + 断点游标） |
+| `start_collector.ps1` | Windows 采集监督进程（单实例互斥锁 + 自动重连 SSH 隧道 + 60 秒增量轮询 + 心跳文件） |
+| `deploy/watchdog_collector.ps1` | Windows 巡检看门狗（每 5 分钟检查进程树/心跳/健康接口，异常自动清理重启，支持退避期豁免） |
+| `deploy/run_hidden.vbs` | Windows 无窗启动包装器（通过 `wscript.exe` 隐藏拉起 `.ps1`，消除定时任务闪窗） |
+| `deploy/wx_firewall.service` | Linux systemd 生产服务单元（默认绑定 `127.0.0.1:${WX_FW_PORT}`） |
+| `.env.example` | 服务端与本机采集端统一环境变量模板 |
 | `requirements.txt` | 云端服务端 Python 依赖 |
 | `collector-requirements.txt` | Windows 采集端轻量 Python 依赖 |
-| `.env.example` | 环境变量与默认配置模板 |
-| `tests/test_firewall.py` | 离线单元测试（临时目录 + Mock，不触网） |
+| `tests/test_firewall.py` | 服务端单元测试（鉴权、入库去重、定时窗口、兜底、Watchdog、`/admin` 表单） |
+| `tests/test_collector.py` | 采集端单元测试（URL 解析、群匹配、游标恢复、重叠窗口防重、回填与 WAL 校验） |
+| `tests/test_watchdog_contract.py` | Windows 脚本契约与集成测试（UTF-8 BOM / ASCII / CRLF、PS 5.1 AST、`run_hidden.vbs`、退避豁免） |
 | `LICENSE` | MIT 开源协议 |
 
-## 10 分钟上手部署
+## 完整部署指引（人类 & AI 代理通用）
+
+### 总体架构与环境要求
+
+```text
+[Windows 本机: PC 微信客户端]
+   └─(只读拷贝解密 snapshot)─▶ collector.py ──▶ http://127.0.0.1:<LOCAL_PORT>
+                                                       │
+         计划任务 \MsgDistill                            │ SSH 本地端口转发 (-L)
+         (wscript.exe -> run_hidden.vbs)               ▼
+[Linux VPS: /opt/wx_firewall] ◀──────────────── ssh -N <SSH_ALIAS>
+   └─ systemd wx_firewall (uvicorn 仅监听 127.0.0.1:<PORT>)
+        ├─ /ingest, /api/groups, /api/heartbeat (INGEST_TOKEN)
+        ├─ /admin, /api/config, /digest/run     (ADMIN_TOKEN + Cookie)
+        └─ APScheduler 定时脱水 ──▶ SMTP 邮件日报 / 急件告警 / 滴答清单
+```
+
+* **云端 VPS**：Linux（含 `systemd` + `Python >= 3.10` + `curl`）。
+* **本机电脑**：Windows 10/11（含 Windows 桌面版微信 + OpenSSH 客户端 + `Python >= 3.10` + PowerShell 5.1）。
+
+> **给 AI 助手的执行前检查清单（请先向用户确认以下信息后再动手）**：
+> 1. **SSH 登录方式**：VPS 地址/别名、SSH 端口、用户名与私钥路径（建议免密登录）。
+> 2. **自定义监听端口 `<PORT>`**：自选 1 个服务端与本机均未被占用的高位端口（示例均用 `<PORT>` 占位；Windows 上需避开 `netsh interface ipv4 show excludedportrange protocol=tcp` 列出的保留范围）。
+> 3. **大模型与邮箱凭据**：`LLM_API_KEY`（如 DeepSeek Key）、`SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS`（如 QQ 邮箱授权码）、`USER_EMAIL` 与可选 `DIDA_EMAIL`。
+> 4. **本地微信只读密钥**：用户需自行提前导出 `all_keys.json`（含 `_db_dir` 及 `contact/contact.db`、`message/message_*.db` 的 `enc_key`），**切勿用脚本强行注入或修改微信进程**。
+
+---
 
 ### 第一步：部署云端防火墙（Linux VPS）
 
+`deploy/wx_firewall.service` 默认工作目录为 `/opt/wx_firewall`（如改目录请同步修改该 `.service` 文件）。以下以 root（或具 sudo 权限用户）在 VPS 上执行：
+
+1. **放置代码与安装依赖**：
+
 ```bash
-sudo mkdir -p /opt/msg_distill && sudo chown $USER:$USER /opt/msg_distill
-cd /opt/msg_distill
-# 拉取代码后创建独立虚拟环境
+mkdir -p /opt/wx_firewall && cd /opt/wx_firewall
+# 从仓库克隆或上传代码到 /opt/wx_firewall 后：
 python3 -m venv venv
 ./venv/bin/pip install --no-cache-dir -r requirements.txt
-
-cp .env.example .env
-# 编辑 .env，填入 LLM_API_KEY、SMTP_*、USER_EMAIL、DIDA_EMAIL 以及 32 位随机 INGEST_TOKEN
-chmod 600 .env
-
-# 后台启动（配合 SSH 隧道建议只绑 127.0.0.1；将 <PORT> 替换为实际端口）
-screen -dmS msg_distill bash -c "cd /opt/msg_distill && ./venv/bin/uvicorn firewall:app --host 127.0.0.1 --port <PORT>"
 ```
 
-**端到端验收（30 秒看效果）：**
+2. **生成随机 Token 并配置 `.env`**：
 
 ```bash
-TOKEN="<你的32位INGEST_TOKEN>"
-PORT="<你的服务端口>"
-
-# 1. 灌入 1 条“收到”水群 + 1 条白名单带文件 PUA 通知
-curl -sS -X POST "http://127.0.0.1:${PORT}/ingest" \
-  -H "Content-Type: application/json" \
-  -H "x-token: $TOKEN" \
-  -d '[
-    {"group_name":"示例工作群","sender":"普通同事","msg_type":"text","content":"收到！领导辛苦了🌹","ts":1700000001,"at_me":false},
-    {"group_name":"示例工作群","sender":"王总","msg_type":"file","content":"[文件] Q4复盘表.xlsx 自愿参加，但我会逐份看，周六14:00前发群里，别等周一投屏未交名单[微笑]","ts":1700000002,"at_me":false}
-  ]'
-
-# 2. 立即触发一次脱水汇总（调试跳过高峰门禁加 ?force=true）
-curl -sS -X POST "http://127.0.0.1:${PORT}/digest/run?force=true" -H "x-admin-token: $ADMIN_TOKEN"
+cp .env.example .env
+# 生成 3 组独立 32 字节随机 hex 密钥，分别填入 INGEST_TOKEN / ADMIN_TOKEN / ADMIN_SESSION_SECRET：
+python3 -c "import secrets; [print(secrets.token_hex(32)) for _ in range(3)]"
+chmod 600 .env
 ```
 
-邮箱收到干爽日报、滴答清单收到自动建好的任务，云端即封板。通过 SSH 隧道在电脑浏览器打开 `http://127.0.0.1:<本地端口>/admin`（或配置反向代理 + HTTPS 后用手机打开），输入 `ADMIN_TOKEN` 登录即可，后续改群、白名单与三段式汇总时间全在这里点。生产环境建议使用仓库附带的 `deploy/wx_firewall.service`（Linux systemd）与 `deploy/watchdog_collector.ps1`（Windows 计划任务每 5 分钟巡检）。
+编辑 `/opt/wx_firewall/.env`，至少填写下列必填项（**注意：务必显式加上 `WX_FW_PORT`，systemd 启动参数会读取它**）：
 
-### 第二步：接入 Windows 本地只读采集端
+| 变量 | 说明 | 示例 / 建议值 |
+| --- | --- | --- |
+| `WX_FW_PORT` | 服务端回环监听端口（**`wx_firewall.service` 必填**） | `<PORT>` |
+| `LLM_PROVIDER` / `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | 大模型配置（默认 DeepSeek 国内直连） | `deepseek` / `<KEY>` / `https://api.deepseek.com` / `deepseek-chat` |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | 邮件服务器（如 QQ 邮箱 SSL `465` + 授权码） | `smtp.qq.com` / `465` |
+| `USER_EMAIL` / `DIDA_EMAIL` | 日报与告警接收邮箱 / 滴答清单收集箱（至少填 1 个） | `you@example.com` |
+| `INGEST_TOKEN` / `ADMIN_TOKEN` / `ADMIN_SESSION_SECRET` | 三组高强度随机密钥（严格隔离采集与管理权限） | 上一步生成的随机 hex |
+| `DIGEST_TIMES` | 汇总窗口（逗号分隔 `HH:MM`，支持单个如 `21:00` 或三段式） | `21:00` 或 `11:50,17:50,22:00` |
+| `HEARTBEAT_TIMEOUT_SEC` / `WATCHDOG_REPEAT_SEC` / `WATCHDOG_QUIET_HOURS` | Watchdog 掉线阈值（秒）、重复间隔（`0`=每次掉线只发 1 封）、免打扰时段 | `1200` / `0` / `23:00-08:30` |
 
-1. **安装轻量依赖**：
+3. **安装 systemd 服务并核验回环监听**：
+
+```bash
+cp /opt/wx_firewall/deploy/wx_firewall.service /etc/systemd/system/wx_firewall.service
+systemctl daemon-reload
+systemctl enable --now wx_firewall
+sleep 2
+
+# 验收 1：服务状态为 active，且仅监听 127.0.0.1:<PORT>（不能监听 0.0.0.0）
+systemctl is-active wx_firewall
+ss -tlnp | grep <PORT>
+
+# 验收 2：存活与就绪探针返回 200
+curl -fsS http://127.0.0.1:<PORT>/health/live
+echo ""
+curl -fsS http://127.0.0.1:<PORT>/health/ready
+echo ""
+```
+
+4. **服务端端到端冒烟验收**（使用实际 `.env` 中的 Token 和端口）：
+
+```bash
+set -a && source /opt/wx_firewall/.env && set +a
+
+# 1. 写入 1 条水群消息 + 1 条带文件通知
+curl -fsS -X POST "http://127.0.0.1:${WX_FW_PORT}/ingest" \
+  -H "Content-Type: application/json" \
+  -H "x-token: ${INGEST_TOKEN}" \
+  -d '[
+    {"group_name":"示例工作群","sender":"普通同事","msg_type":"text","content":"收到！辛苦了","ts":1700000001,"at_me":false},
+    {"group_name":"示例工作群","sender":"某老师","msg_type":"file","content":"[文件] 提交表.xlsx 周六14:00前提交至邮箱","ts":1700000002,"at_me":false}
+  ]'
+
+# 2. 立即触发一次测试汇总（?force=true 跳过高峰避让检查）
+curl -fsS -X POST "http://127.0.0.1:${WX_FW_PORT}/digest/run?force=true" \
+  -H "x-admin-token: ${ADMIN_TOKEN}"
+```
+
+邮箱收到测试日报即说明服务端链路、LLM 调用与 SMTP 投递全部通畅。
+
+---
+
+### 第二步：配置 Windows 免密 SSH 隧道
+
+在 Windows 本机 `%USERPROFILE%\.ssh\config` 添加连接别名（将 `<SSH_ALIAS>`、`<VPS_IP>`、`<SSH_USER>` 与私钥文件名替换为实际值，确保可非交互登录）：
+
+```sshconfig
+Host <SSH_ALIAS>
+    HostName <VPS_IP>
+    User <SSH_USER>
+    Port 22
+    IdentityFile C:\Users\<你的用户名>\.ssh\<私钥文件名>
+    IdentitiesOnly yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+```
+
+PowerShell 验证免密连通性（必须零密码提示直接返回 `ssh_ok`）：
+
+```powershell
+ssh -F "$env:USERPROFILE\.ssh\config" -o BatchMode=yes -o ConnectTimeout=10 <SSH_ALIAS> "echo ssh_ok"
+```
+
+---
+
+### 第三步：安装并验证 Windows 只读采集端
+
+在 Windows 仓库目录 `<REPO_DIR>` 下执行：
+
+1. **安装轻量依赖并放入密钥文件**：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install --upgrade pip
+.\.venv\Scripts\pip install -r collector-requirements.txt
+```
+
+将第三方本地只读工具导出的 `all_keys.json` 放到 `<REPO_DIR>\all_keys.json`（或写到 `.env` 的 `WX_KEYS_FILE` 路径）。其必需字段结构如下：
+
+```json
+{
+  "_db_dir": "C:\\Users\\<你的用户名>\\Documents\\xwechat_files\\<你的wxid>\\db_storage",
+  "contact/contact.db": { "enc_key": "<64位十六进制密钥>" },
+  "message/message_0.db": { "enc_key": "<64位十六进制密钥>" }
+}
+```
+
+> 若本地存在多个 `message_N.db` 分片（如 `message_1.db`），需一并包含在 `all_keys.json` 中，否则未包含的分片会被跳过。
+
+2. **填写本机 `.env`（必须在运行 `--dry-run` 之前配置）**：
+
+复制模板 `copy .env.example .env`，取消注释并填写本机采集段参数（`collector.py` 启动时会校验服务地址配置）：
+
+```ini
+INGEST_TOKEN=<与服务端一致的INGEST_TOKEN>
+WX_FW_URL=http://127.0.0.1:<LOCAL_PORT>
+WX_FW_PORT=<服务端监听的PORT>
+WX_SSH_LOCAL_PORT=<LOCAL_PORT，通常与WX_FW_PORT相同>
+WX_SSH_HOST=<第二步中的SSH_ALIAS>
+# 可选：若 all_keys.json 不在仓库根目录，指定绝对路径
+# WX_KEYS_FILE=D:\path\to\all_keys.json
+```
+
+3. **本地只读解码验收（不推送云端）**：
+
+```powershell
+# 确保电脑桌面版微信已登录，并至少拉取过消息到本地数据库
+.\.venv\Scripts\python.exe .\collector.py --dry-run --no-wait --stats-only --groups "<填一个真实存在的群名或@chatroom>"
+```
+
+输出出现 `Scan complete: matched_groups=1 collected=<N>` 且无解密报错，说明本地 DB 路径与 `all_keys.json` 完全正确。
+
+---
+
+### 第四步：配置 Windows 无窗静默后台守护（零闪窗）
+
+> **重要提示（尤其是 AI 代理执行部署时）**：
+> * 直接在终端里运行 `start_collector.ps1` 会在工具子进程回收或关掉终端时连带终止采集进程；
+> * 定时任务若直接执行 `powershell.exe -WindowStyle Hidden` 每 5 分钟会瞬间弹出黑框再隐藏；
+> * 必须通过 **`wscript.exe //B //Nologo "<REPO_DIR>\deploy\run_hidden.vbs"`** 配合 Windows 计划任务运行：既零闪窗，又脱离终端生命周期持久存活。
+
+在 PowerShell 中注册 `\MsgDistill` 计划任务（每 5 分钟巡检 + 开机登录自启）并立即触发：
+
+```powershell
+$RepoDir = (Get-Location).Path
+$VbsPath = Join-Path $RepoDir "deploy\run_hidden.vbs"
+
+$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "//B //Nologo `"$VbsPath`""
+$triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+$triggerLogon  = New-ScheduledTaskTrigger -AtLogOn
+$settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+    -MultipleInstances IgnoreNew
+
+Register-ScheduledTask -TaskName "MsgDistill" `
+    -Action $action `
+    -Trigger @($triggerRepeat, $triggerLogon) `
+    -Settings $settings `
+    -Force | Out-Null
+
+Start-ScheduledTask -TaskName "MsgDistill"
+Start-Sleep -Seconds 8
+```
+
+**全链路验收检查**（另开命令或等几秒后核验以下 4 项）：
+
+```powershell
+# 1. 检查监督状态文件：repo_dir 中文路径正常、supervisor_pid / ssh_pid > 0、phase 不停留在错误态
+Get-Content .\logs\collector_supervisor.json -Raw -Encoding UTF8
+
+# 2. 检查采集日志：看到 SSH tunnel verified healthy 与 Entering 60s incremental polling loop...
+Get-Content .\logs\collector_ps.log -Tail 10 -Encoding UTF8
+
+# 3. 核验看门狗静默巡检返回 0
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\watchdog_collector.ps1
+echo "WATCHDOG_EXIT=$LASTEXITCODE"
+
+# 4. 核验本机转发与管理页均返回 200
+Invoke-WebRequest -Uri "http://127.0.0.1:<LOCAL_PORT>/health/live" -UseBasicParsing | Select-Object StatusCode, Content
+Invoke-WebRequest -Uri "http://127.0.0.1:<LOCAL_PORT>/admin" -UseBasicParsing | Select-Object StatusCode
+```
+
+---
+
+### 第五步：进入 `/admin` 控制台完成热配置与日常调优
+
+1. 浏览器打开 **`http://127.0.0.1:<LOCAL_PORT>/admin`**（注意根路径 `/` 返回 `404`，控制台入口是 `/admin`），输入 `.env` 里的 `ADMIN_TOKEN` 登录。
+2. **推荐把监控群与白名单换成稳定 ID（防改名失配）**：
+   可在仓库目录用以下只读脚本从本机 `contact.db` 列出所有群的 `@chatroom` ID 和成员微信 ID（仅读取本地临时副本，不修改任何库）：
 
    ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -r collector-requirements.txt
+   @'
+   import sqlite3, tempfile
+   from pathlib import Path
+   from contextlib import closing
+   import collector
+
+   db_dir = collector.auto_find_db_dir(collector.DEFAULT_KEYS_FILE)
+   key_map = collector.load_key_map(collector.DEFAULT_KEYS_FILE)
+   with tempfile.TemporaryDirectory() as tmp:
+       out = Path(tmp) / "contact.db"
+       collector.decrypt_db_with_wal(db_dir / "contact" / "contact.db", key_map["contact/contact.db"], out)
+       with closing(sqlite3.connect(out)) as conn:
+           for u, rem, nick, alias in conn.execute("SELECT username, remark, nick_name, alias FROM contact WHERE username LIKE '%@chatroom'"):
+               disp = (rem or "").strip() or (nick or alias or u).strip()
+               print(f"{disp}\t{u}")
+   '@ | .\.venv\Scripts\python -
    ```
 
-2. **准备本地只读密钥文件（`all_keys.json`）**：
-   本项目不包含任何密钥提取代码，请自行使用第三方本地只读工具导出个人账号的 `all_keys.json`，放到项目目录（或通过 `.env` 的 `WX_KEYS_FILE` 指定路径）。
+   - `watched_groups`：填入 `@chatroom` ID（兼容精确群名，建议换用 `@chatroom` ID）。
+   - `vip_senders`：支持混合配置——把老师/辅导员的精确微信 ID（如 `wxid_...`）和兜底称呼词（如 `辅导员, 班长, 老师, 教务`）一起填进去，按英文/中文逗号或换行分隔。
+3. **汇总时间与免打扰时段**：
+   - `digest_times`：支持只填 1 个时间（如 `21:00`）或逗号分隔多个时间（如 `11:50, 17:50, 22:00`，中英文逗号均可）。
+   - `watchdog_quiet_hours`：默认 `23:00-08:30`，留空保存即可关闭夜间免打扰。
+4. **日常使用建议**：在桌面版微信 **设置 → 通用设置** 勾选「开机时自动启动微信」，并在手机端授权自动登录，这样每次开机即可全自动接管采集与补采。
 
-3. **填写 `.env` 并启动**：
-   在 `.env` 中配置 `INGEST_TOKEN`、`WX_SSH_HOST`、`WX_FW_PORT`（以及可选 `WX_SSH_LOCAL_PORT`），先用 `--groups` 纯本地解码预览，确认无误再一键挂起（会自动维护 SSH 隧道并拉取云端配置）：
+## 常见问题排查
 
-   ```powershell
-   # 先纯本地解码预览，不连云端也不推送（将群名替换为实际群名；可加 --stats-only 仅看条数）
-   .\.venv\Scripts\python.exe .\collector.py --dry-run --no-wait --groups "你的测试群名"
-
-   # 正式启动（自动拉起加密 SSH 隧道 + 等待回填稳定 + 60 秒静默轮询）
-   .\start_collector.ps1
-   ```
+| 现象 | 排查方式与原因 | 解决方式 |
+| --- | --- | --- |
+| 浏览器打不开 `http://127.0.0.1:<LOCAL_PORT>/admin` | 先看 `netstat -ano \| Select-String ":<LOCAL_PORT>"`；若无监听，检查计划任务与 `logs\watchdog.log`、`logs\collector_ps.log` | 确认访问的是 `/admin` 而非 `/`；检查 `%USERPROFILE%\.ssh\config` 免密登录是否正常；运行 `Start-ScheduledTask -TaskName "MsgDistill"` |
+| `collector.py` 报 `未配置 WX_FW_URL、WX_SSH_LOCAL_PORT 或 WX_FW_PORT` | 本机 `.env` 未填写服务端地址或端口 | 在仓库 `.env` 中配置 `WX_FW_URL`、`WX_FW_PORT`、`WX_SSH_LOCAL_PORT` |
+| `start_collector.ps1` 日志频繁出现 `SSH exited early` | SSH 别名/私钥权限/`BatchMode=yes` 失败或服务端端口未起来 | 本机手动测 `ssh -F "$env:USERPROFILE\.ssh\config" -o BatchMode=yes <SSH_ALIAS> "echo ok"`；服务端核查 `systemctl status wx_firewall` 与 `ss -tlnp \| grep <PORT>` |
+| 微信收到消息但日报没扫到 | `collector_ps.log` 是否正在轮询？`matched_groups` 是否为 `0`？PC 微信是否未登录？ | 登录 PC 微信待消息同步落盘；确认群 `@chatroom` ID 在 `/admin` 的 `watched_groups` 中 |
+| 编辑 `.env` 改完参数不生效 | 服务端 `.env` 为启动时加载 | 修改服务端 `/opt/wx_firewall/.env` 后执行 `systemctl restart wx_firewall`；`/admin` 页面的表单项热保存即时生效，无需重启 |
 
 ## 本地单元测试
 
+完整运行服务端、采集端与 Windows Watchdog 契约测试：
+
 ```powershell
-pip install -r requirements.txt -r collector-requirements.txt
-python -m unittest discover -s tests -v
+.\.venv\Scripts\python -m pip install -r requirements.txt -r collector-requirements.txt
+.\.venv\Scripts\python -m unittest discover -s tests -v
 ```
+
+> 如需在干净仓库上确认没有误提交隐私信息（密钥、真实端口、真实微信 ID 等），可在提交前检查 `git status` 确保 `.env`、`all_keys.json`、`collector_state.json`、`logs/`、`data/` 均未进入版本跟踪。
 
 ## 免责声明与开源协议
 
