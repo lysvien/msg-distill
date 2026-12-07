@@ -1264,7 +1264,13 @@ class FirewallTests(unittest.TestCase):
 
     @patch("firewall.smtplib.SMTP_SSL", FakeSMTPSSL)
     def test_admin_ui_and_api_config_watchdog_quiet_hours(self):
+        import re
+        import shutil
+        import subprocess
         from datetime import timedelta
+
+        login_page = self.client.get("/admin")
+        self.assertEqual(login_page.status_code, 200)
 
         login_res = self.client.post("/admin/login", json={"token": self.admin_token})
         self.assertEqual(login_res.status_code, 200)
@@ -1273,6 +1279,25 @@ class FirewallTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn('id="watchdog_quiet_hours"', page.text)
         self.assertIn("23:00-08:30", page.text)
+        self.assertIn(r'showStatus(true, "汇总执行完成：\n"', page.text)
+
+        node_bin = shutil.which("node")
+        for idx, html_doc in enumerate((login_page.text, page.text)):
+            scripts = re.findall(r"<script>([\s\S]*?)</script>", html_doc)
+            self.assertTrue(scripts, f"Expected <script> block in /admin response #{idx}")
+            if node_bin:
+                with tempfile.TemporaryDirectory() as js_tmp:
+                    for s_i, js_code in enumerate(scripts):
+                        js_file = Path(js_tmp) / f"admin_{idx}_{s_i}.js"
+                        js_file.write_text(js_code, encoding="utf-8")
+                        chk = subprocess.run(
+                            [node_bin, "--check", str(js_file)],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                        self.assertEqual(chk.returncode, 0, f"JS syntax error: {chk.stderr}")
 
         # Update quiet hours to 22:00-09:00 via API -> 22:25 offline check stays silent
         res_upd = self.client.post(

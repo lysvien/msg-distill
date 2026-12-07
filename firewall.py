@@ -2742,7 +2742,10 @@ def admin_page(
         }});
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
-        showStatus(true, "保存成功！下次汇总时间：" + (data.next_run_time || payload.digest_times));
+        const qh = (data.config && data.config.watchdog_quiet_hours && data.config.watchdog_quiet_hours.length)
+          ? data.config.watchdog_quiet_hours.join(", ")
+          : "已关闭";
+        showStatus(true, "保存成功！下次汇总时间：" + (data.next_run_time || payload.digest_times) + " ｜ 免打扰时段：" + qh);
       }} catch (err) {{
         showStatus(false, "保存失败：" + err.message);
       }} finally {{
@@ -2757,7 +2760,7 @@ def admin_page(
         }});
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
-        showStatus(true, "汇总执行完成：\n" + JSON.stringify(data, null, 2));
+        showStatus(true, "汇总执行完成：\\n" + JSON.stringify(data, null, 2));
       }} catch (err) {{
         showStatus(false, "汇总失败：" + err.message);
       }} finally {{
