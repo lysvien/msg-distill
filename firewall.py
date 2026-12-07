@@ -1823,11 +1823,59 @@ def run_daily_digest(force: bool = False) -> dict[str, Any]:
         _DIGEST_LOCK.release()
 
 
+def _get_heartbeat_timeout_sec() -> int:
+    return max(60, int(os.getenv("HEARTBEAT_TIMEOUT_SEC", "1200") or "1200"))
+
+
+def _get_watchdog_repeat_sec() -> int:
+    raw = os.getenv("WATCHDOG_REPEAT_SEC", "0").strip()
+    if not raw:
+        return 0
+    val = int(raw)
+    return 0 if val <= 0 else max(300, val)
+
+
+def _get_watchdog_quiet_hours() -> str:
+    raw = os.getenv("WATCHDOG_QUIET_HOURS")
+    return "23:00-08:30" if raw is None else raw.strip()
+
+
+def _is_in_quiet_hours(dt: datetime, quiet_window: str) -> bool:
+    """Return True when Asia/Shanghai time falls inside any configured quiet window."""
+    if not quiet_window:
+        return False
+    current = dt.replace(tzinfo=SHANGHAI_TZ) if dt.tzinfo is None else dt.astimezone(SHANGHAI_TZ)
+    cur_min = current.hour * 60 + current.minute
+    for win in _split_csv_list(quiet_window):
+        match = PEAK_WINDOW_RE.match(win)
+        if not match:
+            continue
+        start = int(match.group(1)) * 60 + int(match.group(2))
+        end = int(match.group(3)) * 60 + int(match.group(4))
+        if start < end and start <= cur_min < end:
+            return True
+        if start > end and (cur_min >= start or cur_min < end):
+            return True
+    return False
+
+
+def _format_offline_duration(mins: int) -> str:
+    if mins < 60:
+        return f"{mins} 分钟"
+    hours, rem = divmod(mins, 60)
+    if rem == 0:
+        return f"{hours} 小时"
+    return f"{hours} 小时 {rem} 分钟"
+
+
 def check_collector_watchdog(now: Optional[datetime] = None) -> dict[str, Any]:
-    """Monitor collector heartbeat staleness and actively send offline/recovery email alerts."""
+    """Monitor collector heartbeat staleness and send edge-triggered offline/recovery email alerts."""
     current_dt = now or now_shanghai()
-    timeout_sec = max(60, int(os.getenv("HEARTBEAT_TIMEOUT_SEC", "600") or "600"))
-    cooldown_sec = max(300, int(os.getenv("WATCHDOG_COOLDOWN_SEC", "3600") or "3600"))
+    timeout_sec = _get_heartbeat_timeout_sec()
+    repeat_sec = _get_watchdog_repeat_sec()
+    quiet_hours = _get_watchdog_quiet_hours()
+    in_quiet = _is_in_quiet_hours(current_dt, quiet_hours)
+
     last_hb_raw = _get_state("last_heartbeat_at")
     if not last_hb_raw:
         return {"status": "no_heartbeat_yet", "alert_sent": False}
@@ -1845,21 +1893,27 @@ def check_collector_watchdog(now: Optional[datetime] = None) -> dict[str, Any]:
     user_email = cfg.get("user_email", "").strip()
 
     if age_sec > timeout_sec:
-        should_alert = True
         if alerted_raw:
+            if repeat_sec <= 0:
+                return {"status": "offline_cooldown", "age_sec": int(age_sec), "alert_sent": False}
             try:
                 alerted_dt = datetime.fromisoformat(alerted_raw)
                 if alerted_dt.tzinfo is None:
                     alerted_dt = alerted_dt.replace(tzinfo=SHANGHAI_TZ)
-                if (current_dt - alerted_dt).total_seconds() < cooldown_sec:
-                    should_alert = False
+                if (current_dt - alerted_dt).total_seconds() < repeat_sec:
+                    return {"status": "offline_cooldown", "age_sec": int(age_sec), "alert_sent": False}
             except ValueError:
                 pass
-        if should_alert and user_email:
+
+        if in_quiet:
+            return {"status": "offline_quiet_hours", "age_sec": int(age_sec), "alert_sent": False}
+
+        if user_email:
             mins = int(age_sec // 60)
+            dur_text = _format_offline_duration(mins)
             key = f"watchdog:offline:{current_dt.strftime('%Y%m%d%H%M')}"
             body = (
-                f"采集端心跳已超时 {mins} 分钟（上次心跳：{last_hb_raw}）。\n"
+                f"采集端心跳已超时 {dur_text}（上次心跳：{last_hb_raw}）。\n"
                 "防火墙当前可能已离线，请临时手动查看微信群，并检查本地采集进程与 SSH 隧道状态。\n"
             )
             with closing(get_db_connection()) as conn:
@@ -1869,7 +1923,7 @@ def check_collector_watchdog(now: Optional[datetime] = None) -> dict[str, Any]:
                         idempotency_key=key,
                         channel="watchdog_alert",
                         recipient=user_email,
-                        subject=f"【防火墙离线告警】采集端已失联 {mins} 分钟，请临时手动看群",
+                        subject=f"【防火墙离线告警】采集端已失联 {dur_text}，请临时手动看群",
                         body=body,
                         subtype="plain",
                         now=current_dt,
@@ -1884,9 +1938,11 @@ def check_collector_watchdog(now: Optional[datetime] = None) -> dict[str, Any]:
             }
         return {"status": "offline_cooldown", "age_sec": int(age_sec), "alert_sent": False}
 
-    # Collector is online; send recovery notice if previously alerted
+    # Collector is online; clear outage lock and send recovery notice if previously alerted
     if alerted_raw:
         _delete_state("watchdog_alerted_at")
+        if in_quiet:
+            return {"status": "recovered_quiet_hours", "age_sec": int(age_sec), "alert_sent": False}
         if user_email:
             key = f"watchdog:recovery:{current_dt.strftime('%Y%m%d%H%M')}"
             body = f"采集端心跳已恢复正常（最新心跳：{last_hb_raw}）。\n"
@@ -2068,7 +2124,7 @@ def _collect_system_status(now: Optional[datetime] = None) -> dict[str, Any]:
     )
 
     last_hb_raw = _get_state("last_heartbeat_at")
-    hb_timeout_sec = max(60, int(os.getenv("HEARTBEAT_TIMEOUT_SEC", "600") or "600"))
+    hb_timeout_sec = _get_heartbeat_timeout_sec()
     collector_online: Optional[bool] = None
     heartbeat_age_sec: Optional[int] = None
     if last_hb_raw:

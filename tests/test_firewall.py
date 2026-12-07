@@ -1093,17 +1093,19 @@ class FirewallTests(unittest.TestCase):
         self.assertTrue(st1["collector_online"])
         self.assertTrue(st1["healthy"])
 
-        # 15 minutes later without heartbeat -> watchdog sends active offline email alert
-        t_offline = OFF_PEAK_DT + timedelta(minutes=15)
+        # 25 minutes later (> 20m default timeout) without heartbeat -> watchdog sends active offline email alert
+        t_offline = OFF_PEAK_DT + timedelta(minutes=25)
         wd_off = firewall.check_collector_watchdog(now=t_offline)
         self.assertEqual(wd_off["status"], "offline_alerted")
         self.assertTrue(wd_off["alert_sent"])
         self.assertEqual(len(FakeSMTPSSL.sent_messages), 1)
         self.assertIn("防火墙离线告警", _decode_subject(FakeSMTPSSL.sent_messages[0]))
 
-        # Calling watchdog again 5 minutes later respects cooldown (no spam)
+        # Calling watchdog again 5 minutes later OR 12 hours later stays silent (1 alert per outage)
         wd_cool = firewall.check_collector_watchdog(now=t_offline + timedelta(minutes=5))
         self.assertEqual(wd_cool["status"], "offline_cooldown")
+        wd_later = firewall.check_collector_watchdog(now=t_offline + timedelta(hours=12))
+        self.assertEqual(wd_later["status"], "offline_cooldown")
         self.assertEqual(len(FakeSMTPSSL.sent_messages), 1)
 
         # Heartbeat resumes -> watchdog sends recovery email
@@ -1192,6 +1194,73 @@ class FirewallTests(unittest.TestCase):
         )
         self.assertIn("【二级 · 待办与通知】", html_out)
         self.assertNotIn("去情绪", html_out)
+
+    @patch("firewall.smtplib.SMTP_SSL", FakeSMTPSSL)
+    def test_watchdog_quiet_hours_suppresses_overnight_alerts(self):
+        from datetime import timedelta
+
+        with patch.dict(
+            os.environ,
+            {
+                "HEARTBEAT_TIMEOUT_SEC": "1200",
+                "WATCHDOG_REPEAT_SEC": "0",
+                "WATCHDOG_QUIET_HOURS": "23:00-08:30",
+            },
+            clear=False,
+        ):
+            # (a) Shutdown overnight & boot before 08:30 -> 0 offline and 0 recovery emails
+            t_night1 = datetime(2026, 12, 2, 23, 10, tzinfo=firewall.SHANGHAI_TZ)
+            with patch("firewall.now_shanghai", return_value=t_night1):
+                r1 = self.client.post("/api/heartbeat", json={"status": "ok"}, headers={"x-token": self.token})
+                self.assertEqual(r1.status_code, 200)
+
+            wd1 = firewall.check_collector_watchdog(now=t_night1 + timedelta(minutes=30))
+            self.assertEqual(wd1["status"], "offline_quiet_hours")
+            wd2 = firewall.check_collector_watchdog(now=datetime(2026, 12, 3, 3, 0, tzinfo=firewall.SHANGHAI_TZ))
+            self.assertEqual(wd2["status"], "offline_quiet_hours")
+            self.assertEqual(len(FakeSMTPSSL.sent_messages), 0)
+
+            t_boot_early = datetime(2026, 12, 3, 8, 15, tzinfo=firewall.SHANGHAI_TZ)
+            with patch("firewall.now_shanghai", return_value=t_boot_early):
+                r2 = self.client.post("/api/heartbeat", json={"status": "ok"}, headers={"x-token": self.token})
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(r2.json()["watchdog"]["status"], "online")
+            self.assertEqual(len(FakeSMTPSSL.sent_messages), 0)
+
+            # (b) Shutdown overnight & still offline after 08:30 -> 1 morning alert, no repeat, then 1 recovery
+            t_night2 = datetime(2026, 12, 3, 23, 10, tzinfo=firewall.SHANGHAI_TZ)
+            with patch("firewall.now_shanghai", return_value=t_night2):
+                self.client.post("/api/heartbeat", json={"status": "ok"}, headers={"x-token": self.token})
+
+            wd_morn = firewall.check_collector_watchdog(now=datetime(2026, 12, 4, 8, 35, tzinfo=firewall.SHANGHAI_TZ))
+            self.assertEqual(wd_morn["status"], "offline_alerted")
+            self.assertTrue(wd_morn["alert_sent"])
+            self.assertEqual(len(FakeSMTPSSL.sent_messages), 1)
+            self.assertIn("9 小时 25 分钟", _decode_subject(FakeSMTPSSL.sent_messages[0]))
+
+            wd_repeat = firewall.check_collector_watchdog(now=datetime(2026, 12, 4, 10, 0, tzinfo=firewall.SHANGHAI_TZ))
+            self.assertEqual(wd_repeat["status"], "offline_cooldown")
+            self.assertEqual(len(FakeSMTPSSL.sent_messages), 1)
+
+            with patch("firewall.now_shanghai", return_value=datetime(2026, 12, 4, 10, 15, tzinfo=firewall.SHANGHAI_TZ)):
+                r3 = self.client.post("/api/heartbeat", json={"status": "ok"}, headers={"x-token": self.token})
+                self.assertEqual(r3.json()["watchdog"]["status"], "recovered")
+            self.assertEqual(len(FakeSMTPSSL.sent_messages), 2)
+
+            # (c) Daytime offline alerted, recovery happens during quiet hours -> clears lock without email
+            FakeSMTPSSL.sent_messages.clear()
+            t_day = datetime(2026, 12, 4, 22, 0, tzinfo=firewall.SHANGHAI_TZ)
+            with patch("firewall.now_shanghai", return_value=t_day):
+                self.client.post("/api/heartbeat", json={"status": "ok"}, headers={"x-token": self.token})
+            wd_day_off = firewall.check_collector_watchdog(now=t_day + timedelta(minutes=25))
+            self.assertEqual(wd_day_off["status"], "offline_alerted")
+            self.assertEqual(len(FakeSMTPSSL.sent_messages), 1)
+
+            with patch("firewall.now_shanghai", return_value=datetime(2026, 12, 4, 23, 30, tzinfo=firewall.SHANGHAI_TZ)):
+                r4 = self.client.post("/api/heartbeat", json={"status": "ok"}, headers={"x-token": self.token})
+                self.assertEqual(r4.json()["watchdog"]["status"], "recovered_quiet_hours")
+            self.assertEqual(len(FakeSMTPSSL.sent_messages), 1)
+            self.assertIsNone(firewall._get_state("watchdog_alerted_at"))
 
 
 if __name__ == "__main__":
