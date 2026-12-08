@@ -72,6 +72,7 @@ class FirewallTests(unittest.TestCase):
                 "DIDA_EMAIL": "todo@mail.dida365.com",
                 "WATCHED_GROUPS": "示例班级群,学院通知群",
                 "VIP_SENDERS": "辅导员,张老师,班长",
+                "INSTANT_ALERT_MAX_AGE_SEC": "0",
             },
             clear=False,
         )
@@ -1396,6 +1397,177 @@ class FirewallTests(unittest.TestCase):
         self.assertEqual(by_content["消息B"], (1, 1))
         self.assertEqual(by_content["消息C"], (1, 1))
         self.assertEqual(by_content["消息D"], (0, 0))
+
+    @patch("firewall.smtplib.SMTP_SSL", FakeSMTPSSL)
+    @patch("firewall.call_llm_json")
+    def test_digest_time_awareness_custom_rules_and_at_all_instant_freshness(self, mock_llm):
+        import re
+        import shutil
+        import subprocess
+        from datetime import timedelta
+
+        # 1. Default instant max age must be 1800s when env var is omitted
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("INSTANT_ALERT_MAX_AGE_SEC", None)
+            self.assertEqual(firewall._get_instant_alert_max_age_sec(), 1800)
+
+        # 2. Admin UI renders custom_rules field (empty by default) and passes JS syntax check
+        self.assertEqual(self.client.post("/admin/login", json={"token": self.admin_token}).status_code, 200)
+        page = self.client.get("/admin")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('id="custom_rules"', page.text)
+        node_bin = shutil.which("node")
+        if node_bin:
+            scripts = re.findall(r"<script>([\s\S]*?)</script>", page.text)
+            with tempfile.TemporaryDirectory() as js_tmp:
+                for i, js_code in enumerate(scripts):
+                    jf = Path(js_tmp) / f"page_{i}.js"
+                    jf.write_text(js_code, encoding="utf-8")
+                    chk = subprocess.run([node_bin, "--check", str(jf)], capture_output=True, text=True, timeout=10, check=False)
+                    self.assertEqual(chk.returncode, 0, f"JS syntax error: {chk.stderr}")
+
+        # 3. Validate custom_rules length limit & prompt injection behavior
+        bad_rule = self.client.post(
+            "/api/config",
+            headers={"x-admin-token": self.admin_token},
+            json={"custom_rules": "x" * 2001},
+        )
+        self.assertEqual(bad_rule.status_code, 422)
+
+        # Ingest 1 message and run digest with empty custom_rules -> time label included, no custom_rules block
+        fresh_ts = int((OFF_PEAK_DT - timedelta(minutes=5)).timestamp())
+        self.client.post(
+            "/ingest",
+            json=[{
+                "group_name": "示例班级群",
+                "sender": "同学A",
+                "msg_type": "text",
+                "content": "通知消息1",
+                "ts": fresh_ts,
+                "at_me": False,
+            }],
+            headers={"x-token": self.token},
+        )
+        mock_llm.return_value = {"tier_3": [], "tier_2": [], "dropped_ids": [1]}
+        self.assertEqual(self.client.post("/digest/run", headers={"x-admin-token": self.admin_token}).status_code, 200)
+        sys_p1, usr_p1 = mock_llm.call_args[0]
+        self.assertIn("当前汇总时间（北京时间）：2026-12-02 22:00", usr_p1)
+        self.assertIn("时间感知与已过期降级", sys_p1)
+        self.assertIn("必做优先与可选区分", sys_p1)
+        self.assertNotIn("用户补充偏好规则", sys_p1)
+
+        # Configure custom_rules and re-run digest -> injected into system prompt
+        ok_rule = self.client.post(
+            "/api/config",
+            headers={"x-admin-token": self.admin_token},
+            json={"custom_rules": "常规训练如未改动时间无需高优"},
+        )
+        self.assertEqual(ok_rule.status_code, 200)
+        self.assertEqual(ok_rule.json()["config"]["custom_rules"], "常规训练如未改动时间无需高优")
+
+        self.client.post(
+            "/ingest",
+            json=[{
+                "group_name": "示例班级群",
+                "sender": "同学A",
+                "msg_type": "text",
+                "content": "通知消息2",
+                "ts": fresh_ts + 10,
+                "at_me": False,
+            }],
+            headers={"x-token": self.token},
+        )
+        mock_llm.reset_mock()
+        mock_llm.return_value = {"tier_3": [], "tier_2": [], "dropped_ids": [2]}
+        self.assertEqual(self.client.post("/digest/run", headers={"x-admin-token": self.admin_token}).status_code, 200)
+        sys_p2 = mock_llm.call_args[0][0]
+        self.assertIn("用户补充偏好规则", sys_p2)
+        self.assertIn("常规训练如未改动时间无需高优", sys_p2)
+
+        # 4. @all + action cue + fresh -> LLM check triggers & pushes alert, while never_drop stays 0
+        mock_llm.reset_mock()
+        FakeSMTPSSL.sent_messages.clear()
+        with patch.dict(os.environ, {"INSTANT_ALERT_MAX_AGE_SEC": "1800"}, clear=False):
+            # Fresh @all fluff ("今天天气真好", no action cue) -> 0 LLM calls
+            r_fluff = self.client.post(
+                "/ingest",
+                json=[{
+                    "group_name": "示例班级群",
+                    "sender": "普通同学",
+                    "msg_type": "text",
+                    "content": "@所有人 今天天气真好",
+                    "ts": fresh_ts + 20,
+                    "at_me": False,
+                    "at_all": True,
+                }],
+                headers={"x-token": self.token},
+            )
+            self.assertEqual(r_fluff.status_code, 200)
+            self.assertEqual(mock_llm.call_count, 0)
+
+            # Fresh @all with action cue ("今天25届必须到 考试") -> triggers LLM & sends alert
+            mock_llm.return_value = {
+                "is_urgent_tier3": True,
+                "needs_more_context": False,
+                "deadline": "今天22:00前",
+                "action": "参加25届考试",
+                "reason": "当天必到考试",
+            }
+            r_exam = self.client.post(
+                "/ingest",
+                json=[{
+                    "group_name": "示例班级群",
+                    "sender": "学生群主",
+                    "msg_type": "text",
+                    "content": "@所有人 今天25届必须到 考试",
+                    "ts": fresh_ts + 30,
+                    "at_me": False,
+                    "at_all": True,
+                }],
+                headers={"x-token": self.token},
+            )
+            self.assertEqual(r_exam.status_code, 200)
+            self.assertEqual(r_exam.json()["urgent_alerts_sent"], 2)
+            self.assertEqual(mock_llm.call_count, 1)
+            self.assertIn("常规训练如未改动时间无需高优", mock_llm.call_args[0][0])
+
+            # Stale backfill (4h old) -> even VIP/@all urgent message must NOT trigger instant alert
+            mock_llm.reset_mock()
+            FakeSMTPSSL.sent_messages.clear()
+            stale_ts = int((OFF_PEAK_DT - timedelta(hours=4)).timestamp())
+            r_stale = self.client.post(
+                "/ingest",
+                json=[
+                    {
+                        "group_name": "示例班级群",
+                        "sender": "学生群主",
+                        "msg_type": "text",
+                        "content": "@所有人 今天25届必须到 考试补采",
+                        "ts": stale_ts,
+                        "at_me": False,
+                        "at_all": True,
+                    },
+                    {
+                        "group_name": "示例班级群",
+                        "sender": "辅导员",
+                        "msg_type": "text",
+                        "content": "紧急通知：今天18点前签字",
+                        "ts": stale_ts + 1,
+                        "at_me": False,
+                        "at_all": False,
+                    },
+                ],
+                headers={"x-token": self.token},
+            )
+            self.assertEqual(r_stale.status_code, 200)
+            self.assertEqual(r_stale.json()["urgent_alerts_sent"], 0)
+            self.assertEqual(mock_llm.call_count, 0)
+
+        with sqlite3.connect(firewall.get_db_path()) as conn:
+            row = conn.execute(
+                "SELECT at_all, never_drop FROM messages WHERE content='@所有人 今天25届必须到 考试'"
+            ).fetchone()
+        self.assertEqual(row, (1, 0))
 
 
 if __name__ == "__main__":

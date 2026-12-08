@@ -154,6 +154,36 @@ MAX_INGEST_BATCH_SIZE = 200
 MAX_CONTENT_LENGTH = 20000
 DEFAULT_DIGEST_TIMES = ["11:50", "17:50", "22:00"]
 DEFAULT_WATCHDOG_QUIET_HOURS = "23:00-08:30"
+AT_ALL_ACTION_KW = (
+    "截止",
+    "点前",
+    "小时内",
+    "分钟内",
+    "立刻",
+    "立即",
+    "马上",
+    "紧急",
+    "务必",
+    "必须",
+    "点名",
+    "考试",
+    "签字",
+    "签到",
+    "提交",
+    "填表",
+    "上交",
+    "到场",
+    "最后期限",
+    "ddl",
+)
+
+
+def _get_instant_alert_max_age_sec() -> int:
+    raw = os.getenv("INSTANT_ALERT_MAX_AGE_SEC")
+    if raw is None or not raw.strip():
+        return 1800
+    val = int(raw.strip())
+    return 0 if val <= 0 else val
 
 
 def _get_watchdog_quiet_hours() -> str:
@@ -227,6 +257,7 @@ def default_config() -> dict[str, Any]:
         "peak_windows": list(DEFAULT_PEAK_WINDOWS),
         "peak_weekdays_only": True,
         "watchdog_quiet_hours": _split_csv_list(_get_watchdog_quiet_hours()),
+        "custom_rules": os.getenv("CUSTOM_RULES", "").strip(),
         "user_email": os.getenv("USER_EMAIL", "").strip(),
         "dida_email": os.getenv("DIDA_EMAIL", "").strip(),
     }
@@ -268,6 +299,14 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
                 f"Invalid watchdog_quiet_hours window '{win}'; expected HH:MM-HH:MM (e.g. 23:00-08:30)"
             )
 
+    custom_rules = str(
+        raw["custom_rules"]
+        if "custom_rules" in raw and raw["custom_rules"] is not None
+        else defaults["custom_rules"]
+    ).strip()
+    if len(custom_rules) > 2000:
+        raise ValueError("custom_rules exceeds max length (2000 chars)")
+
     return {
         "watched_groups": _split_csv_list(
             raw["watched_groups"] if "watched_groups" in raw else defaults["watched_groups"]
@@ -291,6 +330,7 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
             raw.get("peak_weekdays_only"), defaults["peak_weekdays_only"]
         ),
         "watchdog_quiet_hours": watchdog_quiet_hours,
+        "custom_rules": custom_rules,
         "user_email": str(raw.get("user_email", defaults["user_email"]) or "").strip(),
         "dida_email": str(raw.get("dida_email", defaults["dida_email"]) or "").strip(),
     }
@@ -1168,6 +1208,7 @@ def _verify_instant_tier3(
     matched_urgent: list[str],
     context_rows: Optional[list[dict[str, Any]]] = None,
     allow_more_context: bool = False,
+    custom_rules: str = "",
 ) -> dict[str, Any]:
     now_str = now_shanghai().strftime("%Y-%m-%d %H:%M %Z")
     expand_rule = (
@@ -1176,12 +1217,18 @@ def _verify_instant_tier3(
         if allow_more_context
         else "这是完整上下文，请务必给出最终判定，并置 \"needs_more_context\": false。"
     )
+    custom_block = (
+        f"\n用户补充偏好规则（仅在不违背上述客观判断原则下参考）：\n{custom_rules.strip()}\n"
+        if custom_rules and custom_rules.strip()
+        else ""
+    )
     system_prompt = (
         "你是极度冷静的高校通知筛选防火墙。你的唯一任务是判断一条微信群消息是否属于"
         "『当天或数小时内硬截止的三级紧急事项』（例如今天/今晚/几小时内必须提交、签到、确认、答辩或处理，"
         "否则会错失机会或产生实质后果）。注意：群聊中常有人滥用 @所有人，@所有人 本身不代表紧急，纯寒暄/废话/非当天截止一律判 false。"
         "请剥离情绪化催促、感叹号和官腔，结合前序上下文（如有）仅基于客观时间线判断。"
         f"{expand_rule}"
+        f"{custom_block}"
         "必须只输出 JSON 对象，格式为："
         '{"is_urgent_tier3": true/false, "needs_more_context": false, "deadline": "截止时间或无", "action": "去情绪单行具体动作", "reason": "简短客观理由"}'
     )
@@ -1598,6 +1645,13 @@ def run_daily_digest(force: bool = False) -> dict[str, Any]:
         chunks = _chunk_messages(row_dicts)
         batch_id = f"digest-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
         date_label = now_dt.strftime("%Y-%m-%d")
+        now_label = now_dt.strftime("%Y-%m-%d %H:%M")
+        custom_rules = str(config.get("custom_rules") or "").strip()
+        custom_rules_block = (
+            f"\n用户补充偏好规则（仅在不违背硬底线兜底与 JSON 格式前提下参考）：\n{custom_rules}\n"
+            if custom_rules
+            else ""
+        )
 
         system_prompt = (
             "你是一个冷静、客观、极简的微信群消息『情绪脱水』助手。\n"
@@ -1608,10 +1662,13 @@ def run_daily_digest(force: bool = False) -> dict[str, Any]:
             "2. tier_2（普通事务通知/待办）：压缩为严格的单行客观指令 `[截止时间 / 无硬死线] | [最小动作指令] | [来源群与发送人] | [附件或核对线索]`（无文件则写无）。\n"
             "3. dropped_ids（纯噪音水群）：如'收到'、'谢谢老师'、拍一拍、寒暄祝福、表情包闲聊等无实质任务信息消息的 id 列表。\n"
             "重要判别与覆盖性硬规则：\n"
+            "- 时间感知与已过期降级：请严格对照输入中的「当前汇总时间」判断每条通知的时效。若某活动或截止时间明显早于当前汇总时间且无事后补交或追责风险，严禁放入 tier_3，请降级放到 tier_2 末尾并注明「（已过时间）」，若已无任何后续动作价值则可直接放入 dropped_ids；仅当逾期仍有追责/违纪/需尽快补办时保留高优。\n"
+            "- 必做优先与可选区分：在 tier_2 中，务必将「全员必做 / 涉及考试、学分、成绩、填表、提交材料或证件」的硬性待办排在前面；将「自愿参加 / 有需要可去 / 纯参考」的软性通知排在后面并在动作中注明「（可选）」。\n"
             "- 输入的每一条消息 id 必须且只能出现在 tier_3、tier_2（含 merged_ids）或 dropped_ids 三者之一中，严禁遗漏、严禁重复、严禁捏造不存在的 id。\n"
             "- 群聊中常有人滥用 @所有人（at_all=true），@所有人 与普通消息同等看待，仅看正文客观内容：若只是寒暄/废话/无明确动作，照常放入 dropped_ids；若确有事务待办，按客观程度放入 tier_2 或 tier_3。\n"
             "- 同群同一发送人对同一件事的连续补充或更正，请合并成 1 条放在 tier_2（或 tier_3），并在该条目里附上 `\"merged_ids\": [相关id列表]`，不要拆成两条重复待办！\n"
             "- 注意：不要遗漏关键人(is_vip=true)、非纯文本(is_non_text=true)或单独 @我(at_me=true) 的重要消息。\n"
+            f"{custom_rules_block}"
             "必须只输出严格 JSON 对象，格式如下：\n"
             "{\n"
             '  "tier_3": [{"id": 1, "merged_ids": [1], "group_name": "...", "sender": "...", "deadline": "...", "action": "...", "attachment": "...", "summary": "..."}],\n'
@@ -1647,7 +1704,11 @@ def run_daily_digest(force: bool = False) -> dict[str, Any]:
                 }
                 for r in chunk
             ]
-            base_user_prompt = json.dumps(formatted_msgs, ensure_ascii=False, indent=2)
+            base_user_prompt = (
+                f"当前汇总时间（北京时间）：{now_label}\n\n"
+                "待处理消息列表：\n"
+                + json.dumps(formatted_msgs, ensure_ascii=False, indent=2)
+            )
 
             validation: Optional[dict[str, Any]] = None
             last_llm_error = ""
@@ -2094,6 +2155,7 @@ class ConfigUpdate(BaseModel):
     peak_windows: Optional[Union[list[str], str]] = None
     peak_weekdays_only: Optional[bool] = None
     watchdog_quiet_hours: Optional[Union[list[str], str]] = None
+    custom_rules: Optional[str] = None
     user_email: Optional[str] = None
     dida_email: Optional[str] = None
 
@@ -2264,6 +2326,9 @@ def ingest_messages(
     vip_senders = [s.lower() for s in config["vip_senders"] if s.strip()]
     high_risk_kw = [k.strip() for k in config["high_risk_kw"] if k.strip()]
     urgent_kw = [k.strip() for k in config["urgent_kw"] if k.strip()]
+    custom_rules = str(config.get("custom_rules") or "").strip()
+    max_age_sec = _get_instant_alert_max_age_sec()
+    now_epoch = now_shanghai().timestamp()
 
     inserted = 0
     duplicates = 0
@@ -2382,8 +2447,29 @@ def ingest_messages(
                 _append_evidence(msg_record)
                 evidence_saved += 1
 
-            # @所有人 is treated identically to ordinary messages at code level; only @me / VIP + urgent_kw trigger instant check
-            if (at_me_int or is_vip) and matched_urgent:
+            # @me / VIP + urgent_kw always check (with fail-safe); @all + urgent_kw + action cue also LLM-verified (no fail-safe).
+            # Skip instant alerts for stale backfilled messages (> INSTANT_ALERT_MAX_AGE_SEC).
+            direct_instant_eligible = bool((at_me_int or is_vip) and matched_urgent)
+            at_all_instant_eligible = bool(
+                (not direct_instant_eligible)
+                and at_all_int
+                and matched_urgent
+                and any(kw in content_lower for kw in AT_ALL_ACTION_KW)
+            )
+            if direct_instant_eligible or at_all_instant_eligible:
+                is_stale_for_instant = bool(
+                    max_age_sec > 0
+                    and ts_epoch is not None
+                    and (now_epoch - ts_epoch) > max_age_sec
+                )
+                if is_stale_for_instant:
+                    logger.info(
+                        "Skipping instant alert for stale message id=%d (age=%ds > max=%ds)",
+                        msg_row_id,
+                        int(now_epoch - ts_epoch),
+                        max_age_sec,
+                    )
+                    continue
                 try:
                     all_ctx = _fetch_recent_group_context(
                         conn,
@@ -2401,6 +2487,7 @@ def ingest_messages(
                         matched_urgent,
                         context_rows=ctx_stage1,
                         allow_more_context=can_expand,
+                        custom_rules=custom_rules,
                     )
                     if can_expand and bool(verdict.get("needs_more_context")):
                         verdict = _verify_instant_tier3(
@@ -2408,6 +2495,7 @@ def ingest_messages(
                             matched_urgent,
                             context_rows=all_ctx,
                             allow_more_context=False,
+                            custom_rules=custom_rules,
                         )
                     if bool(verdict.get("is_urgent_tier3")):
                         urgent_alerts_sent += _send_instant_urgent_alert(
@@ -2416,7 +2504,7 @@ def ingest_messages(
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Instant Tier-3 check/alert failed: %s", exc)
                     errors.append(f"instant_alert_error: {exc}")
-                    if "no_recipients_configured" not in str(exc):
+                    if direct_instant_eligible and "no_recipients_configured" not in str(exc):
                         # Fail-Safe: LLM failure on VIP/@me + urgent_kw must push truncated raw text instead of dropping
                         try:
                             fs_verdict = {
@@ -2694,6 +2782,9 @@ def admin_page(
     <label for="watchdog_quiet_hours">离线告警免打扰时段（watchdog_quiet_hours，北京时间 HH:MM-HH:MM，留空关闭）</label>
     <input id="watchdog_quiet_hours" type="text" value="{html.escape(quiet_hours_text)}" placeholder="23:00-08:30">
 
+    <label for="custom_rules">个人补充规则（custom_rules，可选，留空按通用必做优先规则处理）</label>
+    <textarea id="custom_rules" placeholder="可选：补充你个人希望特殊处理或降级的说明（默认留空）">{html.escape(str(cfg.get("custom_rules") or ""))}</textarea>
+
     <label for="user_email">日报接收邮箱（user_email）</label>
     <input id="user_email" type="email" value="{html.escape(cfg['user_email'])}" placeholder="you@example.com">
 
@@ -2732,6 +2823,7 @@ def admin_page(
           peak_weekdays_only: document.getElementById("peak_weekdays_only").checked,
           peak_windows: document.getElementById("peak_windows").value,
           watchdog_quiet_hours: document.getElementById("watchdog_quiet_hours").value.trim(),
+          custom_rules: document.getElementById("custom_rules").value.trim(),
           user_email: document.getElementById("user_email").value.trim(),
           dida_email: document.getElementById("dida_email").value.trim()
         }};
