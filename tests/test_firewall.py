@@ -1569,6 +1569,59 @@ class FirewallTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(row, (1, 0))
 
+    def test_digest_html_hides_empty_sections_dedups_meta_and_groups_buckets(self):
+        html_out = firewall._render_digest_html(
+            "2026-12-10",
+            4,
+            [],
+            [
+                {
+                    "id": 1,
+                    "category": "todo",
+                    "group_name": "25机器人2班",
+                    "sender": "宋梓维",
+                    "deadline": "2026-12-11 08:00 早八",
+                    "action": "组长携带纸质版机械设计小组报告到课",
+                    "attachment": "无",
+                },
+                {
+                    "id": 2,
+                    "category": "optional",
+                    "group_name": "八号楼学生群",
+                    "sender": "辅导员",
+                    "deadline": "无硬死线",
+                    "action": "（可选）查看反诈提醒",
+                    "attachment": "图片2张",
+                },
+                {
+                    "id": 3,
+                    "category": "expired",
+                    "group_name": "高水平总群",
+                    "sender": "李天泽",
+                    "deadline": "16:50 点名",
+                    "action": "五点训练点名",
+                    "attachment": "",
+                },
+            ],
+            [],
+            [4],
+        )
+        # Empty tier_3 section must be hidden completely
+        self.assertNotIn("【三级", html_out)
+        self.assertNotIn("今日无三级高风险或强制事项", html_out)
+        # Groups buckets cleanly and renders attachment only when non-empty
+        self.assertIn("📌 近期必办", html_out)
+        self.assertIn("💡 可选 / 参考", html_out)
+        self.assertIn("⏳ 今日已过时间（仅供知悉）", html_out)
+        self.assertIn("📎 图片2张", html_out)
+        self.assertNotIn("无硬死线", html_out)
+        self.assertNotIn("｜ 无", html_out)
+        # Source group + sender appears only once per item
+        self.assertEqual(html_out.count("25机器人2班 · 宋梓维"), 1)
+        # Correct visual ordering: todo before optional before expired
+        self.assertLess(html_out.index("📌 近期必办"), html_out.index("💡 可选 / 参考"))
+        self.assertLess(html_out.index("💡 可选 / 参考"), html_out.index("⏳ 今日已过时间（仅供知悉）"))
+
 
 if __name__ == "__main__":
     unittest.main()

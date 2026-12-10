@@ -1260,6 +1260,75 @@ def _safe_int(val: Any) -> Optional[int]:
         return None
 
 
+def _normalize_digest_meta_text(val: Any, empty_tokens: set[str]) -> str:
+    text = str(val or "").strip()
+    if text.lower() in empty_tokens:
+        return ""
+    return text
+
+
+def _classify_tier2_bucket(item: dict[str, Any]) -> str:
+    """Bucket tier_2 items into 'todo', 'optional', or 'expired'."""
+    cat = str(item.get("category") or "").strip().lower()
+    if cat in {"todo", "optional", "expired"}:
+        return cat
+    joined = " ".join(
+        str(item.get(k) or "") for k in ("deadline", "action", "line")
+    )
+    if any(tok in joined for tok in ("已过时间", "已过期", "已结束")):
+        return "expired"
+    action_or_line = f"{item.get('action') or ''} {item.get('line') or ''}".strip()
+    if any(action_or_line.startswith(p) for p in ("（可选）", "(可选)", "可选：", "可选:")):
+        return "optional"
+    if "（可选）" in action_or_line or "(可选)" in action_or_line:
+        return "optional"
+    return "todo"
+
+
+def _render_tier2_card(item: dict[str, Any], bucket: str) -> str:
+    empty_deadlines = {"无", "无明确截止", "无硬死线", "none", "null", "n/a"}
+    empty_attachments = {"无", "无文件", "无附件", "none", "null", "n/a"}
+
+    group_name = str(item.get("group_name") or "").strip()
+    sender = str(item.get("sender") or "").strip()
+    deadline = _normalize_digest_meta_text(item.get("deadline"), empty_deadlines)
+    attachment = _normalize_digest_meta_text(item.get("attachment"), empty_attachments)
+    raw_line = str(item.get("line") or "").strip()
+    action = str(item.get("action") or "").strip()
+
+    if bucket == "expired":
+        card_style = "margin-bottom:8px;padding:8px 10px;border-radius:6px;background:#f9fafb;border-left:3px solid #d1d5db;color:#6b7280;"
+        pill_style = "display:inline-block;background:#e5e7eb;color:#4b5563;font-size:12px;font-weight:600;padding:1px 6px;border-radius:4px;margin-right:6px;"
+        title_style = "color:#6b7280;"
+    elif bucket == "optional":
+        card_style = "margin-bottom:8px;padding:8px 10px;border-radius:6px;background:#f9fafb;border-left:3px solid #9ca3af;"
+        pill_style = "display:inline-block;background:#e5e7eb;color:#374151;font-size:12px;font-weight:600;padding:1px 6px;border-radius:4px;margin-right:6px;"
+        title_style = "color:#374151;"
+    else:
+        card_style = "margin-bottom:8px;padding:9px 12px;border-radius:6px;background:#f8fafc;border-left:3px solid #2563eb;"
+        pill_style = "display:inline-block;background:#dbeafe;color:#1d4ed8;font-size:12px;font-weight:600;padding:1px 6px;border-radius:4px;margin-right:6px;"
+        title_style = "color:#111827;font-weight:600;"
+
+    if raw_line:
+        body_html = f"<span style='{title_style}'>{html.escape(raw_line)}</span>"
+    else:
+        pill_html = f"<span style='{pill_style}'>⏰ {html.escape(deadline)}</span>" if deadline else ""
+        body_html = f"{pill_html}<span style='{title_style}'>{html.escape(action)}</span>"
+
+    meta_parts = []
+    src_text = " · ".join(x for x in (group_name, sender) if x)
+    if src_text:
+        meta_parts.append(html.escape(src_text))
+    if attachment and (not raw_line or attachment not in raw_line):
+        meta_parts.append(f"📎 {html.escape(attachment)}")
+    meta_html = (
+        f"<div style='color:#6b7280;font-size:12px;margin-top:3px;'>{' ｜ '.join(meta_parts)}</div>"
+        if meta_parts
+        else ""
+    )
+    return f"<li style='{card_style}'>{body_html}{meta_html}</li>"
+
+
 def _render_digest_html(
     date_label: str,
     total_count: int,
@@ -1271,10 +1340,21 @@ def _render_digest_html(
     failsafe_reason: str = "",
 ) -> str:
     unclassified_items = unclassified_items or []
+    summary_bits = [f"本批处理 {total_count} 条"]
+    if tier_3:
+        summary_bits.append(f"三级红线 {len(tier_3)} 条")
+    if tier_2:
+        summary_bits.append(f"二级待办 {len(tier_2)} 条")
+    if fallback_items:
+        summary_bits.append(f"兜底捞回 {len(fallback_items)} 条")
+    if unclassified_items:
+        summary_bits.append(f"未分类 {len(unclassified_items)} 条")
+    summary_bits.append(f"已过滤噪音 {len(dropped_ids)} 条")
+
     parts = [
-        "<html><body style='font-family:-apple-system,BlinkMacSystemFont,sans-serif;line-height:1.6;color:#1f2937;max-width:720px;margin:0 auto;padding:16px;'>",
+        "<html><body style='font-family:-apple-system,BlinkMacSystemFont,sans-serif;line-height:1.55;color:#1f2937;max-width:720px;margin:0 auto;padding:16px;'>",
         f"<h2 style='margin-bottom:4px;'>微信群消息脱水日报 ({html.escape(date_label)})</h2>",
-        f"<p style='color:#6b7280;font-size:13px;margin-top:0;'>本批共处理 {total_count} 条消息 ｜ 三级红线 {len(tier_3)} 条 ｜ 二级待办 {len(tier_2)} 条 ｜ 兜底捞回 {len(fallback_items)} 条 ｜ 未分类待确认 {len(unclassified_items)} 条 ｜ 过滤噪音 {len(dropped_ids)} 条</p>",
+        f"<p style='color:#6b7280;font-size:13px;margin-top:0;'>{' ｜ '.join(summary_bits)}</p>",
     ]
     if failsafe_reason:
         parts.append(
@@ -1283,50 +1363,64 @@ def _render_digest_html(
             "</div>"
         )
 
-    parts.append("<h3 style='color:#b91c1c;border-bottom:2px solid #fecaca;padding-bottom:4px;'>【三级 · 高风险 / 强制 / @我】</h3>")
     if tier_3:
-        parts.append("<ul style='padding-left:20px;'>")
+        parts.append("<h3 style='color:#b91c1c;border-bottom:2px solid #fecaca;padding-bottom:4px;'>【三级 · 高风险 / 强制 / @我】</h3>")
+        parts.append("<ul style='list-style:none;padding-left:0;margin:8px 0 14px;'>")
         for item in tier_3:
             summary = html.escape(str(item.get("summary") or item.get("action") or ""))
-            deadline = html.escape(str(item.get("deadline") or ""))
-            attachment = html.escape(str(item.get("attachment") or ""))
-            group_name = html.escape(str(item.get("group_name") or ""))
-            sender = html.escape(str(item.get("sender") or ""))
-            meta = f"[{group_name} / {sender}]"
-            extra = " ".join(x for x in (f"截止:{deadline}" if deadline else "", f"附件:{attachment}" if attachment else "") if x)
+            deadline = _normalize_digest_meta_text(item.get("deadline"), {"无", "无明确截止", "none", "null"})
+            attachment = _normalize_digest_meta_text(item.get("attachment"), {"无", "无文件", "无附件", "none", "null"})
+            group_name = str(item.get("group_name") or "").strip()
+            sender = str(item.get("sender") or "").strip()
+            src_text = " · ".join(x for x in (group_name, sender) if x)
+            dl_pill = (
+                f"<span style='display:inline-block;background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;padding:1px 6px;border-radius:4px;margin-right:6px;'>⏰ {html.escape(deadline)}</span>"
+                if deadline
+                else ""
+            )
+            meta_pieces = [html.escape(src_text)] if src_text else []
+            if attachment:
+                meta_pieces.append(f"📎 {html.escape(attachment)}")
+            meta_html = (
+                f"<div style='color:#7f1d1d;font-size:12px;margin-top:3px;'>{' ｜ '.join(meta_pieces)}</div>"
+                if meta_pieces
+                else ""
+            )
             parts.append(
-                f"<li style='color:#b91c1c;margin-bottom:8px;'><strong>{meta}</strong> {summary}"
-                + (f" <span style='color:#7f1d1d;font-size:13px;'>({extra})</span>" if extra else "")
-                + "</li>"
+                "<li style='margin-bottom:8px;padding:9px 12px;border-radius:6px;background:#fef2f2;border-left:3px solid #dc2626;color:#991b1b;'>"
+                f"{dl_pill}<strong>{summary}</strong>{meta_html}</li>"
             )
         parts.append("</ul>")
-    else:
-        parts.append("<p style='color:#6b7280;font-size:14px;'>今日无三级高风险或强制事项。</p>")
 
-    parts.append("<h3 style='color:#1d4ed8;border-bottom:2px solid #bfdbfe;padding-bottom:4px;'>【二级 · 待办与通知】</h3>")
     if tier_2:
-        parts.append("<ul style='padding-left:20px;'>")
+        parts.append("<h3 style='color:#1d4ed8;border-bottom:2px solid #bfdbfe;padding-bottom:4px;'>【二级 · 待办与通知】</h3>")
+        buckets: dict[str, list[dict[str, Any]]] = {"todo": [], "optional": [], "expired": []}
         for item in tier_2:
-            line = str(item.get("line") or "").strip()
-            if not line:
-                deadline = str(item.get("deadline") or "无明确截止").strip()
-                action = str(item.get("action") or "").strip()
-                attachment = str(item.get("attachment") or "无").strip()
-                line = f"[{deadline}] + [{action}] + [{attachment}]"
-            group_name = html.escape(str(item.get("group_name") or ""))
-            sender = html.escape(str(item.get("sender") or ""))
-            parts.append(
-                f"<li style='margin-bottom:6px;'><strong>[{group_name} / {sender}]</strong> {html.escape(line)}</li>"
-            )
-        parts.append("</ul>")
-    else:
-        parts.append("<p style='color:#6b7280;font-size:14px;'>今日无二级待办事项。</p>")
+            buckets[_classify_tier2_bucket(item)].append(item)
+        bucket_headers = [
+            ("todo", "📌 近期必办", "#1e40af"),
+            ("optional", "💡 可选 / 参考", "#4b5563"),
+            ("expired", "⏳ 今日已过时间（仅供知悉）", "#6b7280"),
+        ]
+        show_subheaders = sum(1 for k, _, _ in bucket_headers if buckets[k]) > 1 or bool(buckets["optional"] or buckets["expired"])
+        for bkey, btitle, bcolor in bucket_headers:
+            bitems = buckets[bkey]
+            if not bitems:
+                continue
+            if show_subheaders:
+                parts.append(
+                    f"<div style='font-size:13px;font-weight:600;color:{bcolor};margin:10px 0 6px;'>{btitle}</div>"
+                )
+            parts.append("<ul style='list-style:none;padding-left:0;margin:4px 0 12px;'>")
+            for item in bitems:
+                parts.append(_render_tier2_card(item, bkey))
+            parts.append("</ul>")
 
     if fallback_items:
         parts.append(
             "<h3 style='color:#b45309;border-bottom:2px solid #fde68a;padding-bottom:4px;'>【硬底线兜底 · 关键人/非纯文本防漏】</h3>"
         )
-        parts.append("<ul style='padding-left:20px;'>")
+        parts.append("<ul style='list-style:none;padding-left:0;margin:8px 0 14px;'>")
         for row in fallback_items:
             reasons = []
             if row["is_vip"]:
@@ -1337,7 +1431,7 @@ def _render_digest_html(
                 reasons.append("@我")
             tag = " / ".join(reasons) or "硬底线"
             parts.append(
-                "<li style='margin-bottom:8px;background:#fffbeb;padding:6px 8px;border-left:3px solid #f59e0b;'>"
+                "<li style='margin-bottom:8px;background:#fffbeb;padding:8px 10px;border-radius:6px;border-left:3px solid #f59e0b;'>"
                 f"<strong>[{html.escape(row['group_name'])} / {html.escape(row['sender'])}]</strong> "
                 f"<span style='color:#92400e;font-size:12px;'>({html.escape(tag)} · #{row['id']})</span><br>"
                 f"{html.escape(row['content'])}"
@@ -1349,16 +1443,19 @@ def _render_digest_html(
         parts.append(
             "<h3 style='color:#7c3aed;border-bottom:2px solid #ddd6fe;padding-bottom:4px;'>【未分类 · 需人工确认】</h3>"
         )
-        parts.append("<ul style='padding-left:20px;'>")
+        parts.append("<ul style='list-style:none;padding-left:0;margin:8px 0 14px;'>")
         for row in unclassified_items:
             parts.append(
-                "<li style='margin-bottom:8px;background:#f5f3ff;padding:6px 8px;border-left:3px solid #7c3aed;'>"
+                "<li style='margin-bottom:8px;background:#f5f3ff;padding:8px 10px;border-radius:6px;border-left:3px solid #7c3aed;'>"
                 f"<strong>[{html.escape(row['group_name'])} / {html.escape(row['sender'])}]</strong> "
                 f"<span style='color:#5b21b6;font-size:12px;'>(模型未覆盖 · #{row['id']})</span><br>"
                 f"{html.escape(row['content'][:240])}"
                 "</li>"
             )
         parts.append("</ul>")
+
+    if not (tier_3 or tier_2 or fallback_items or unclassified_items):
+        parts.append("<p style='color:#6b7280;font-size:14px;'>本批消息已全部过滤，暂无待办事项。</p>")
 
     parts.append("</body></html>")
     return "".join(parts)
@@ -1485,10 +1582,11 @@ def validate_digest_classification(
         sender = str(item.get("sender") or src["sender"] or "").strip()
         deadline = str(item.get("deadline") or "").strip()
         action = str(item.get("action") or "").strip()
-        attachment = str(item.get("attachment") or "无").strip()
+        attachment = str(item.get("attachment") or "").strip()
+        category = str(item.get("category") or "").strip().lower()
+        if category not in {"todo", "optional", "expired"}:
+            category = ""
         line = str(item.get("line") or "").strip()
-        if not line and action:
-            line = f"[{deadline or '无明确截止'}] + [{action}] + [{attachment or '无'}]"
         if not action and line:
             action = line
         if not group_name:
@@ -1499,6 +1597,7 @@ def validate_digest_classification(
             {
                 "id": mid,
                 "merged_ids": merged_list,
+                "category": category,
                 "group_name": group_name,
                 "sender": sender,
                 "deadline": deadline,
@@ -1659,11 +1758,11 @@ def run_daily_digest(force: bool = False) -> dict[str, Any]:
             "将其分级压缩为纯客观信息 JSON。\n"
             "分级标准：\n"
             "1. tier_3（高风险/越界/强制/单独@我）：涉及违纪处分通报、强制全员签字、必须本人到场或明确点名 @我(at_me=true) 的硬性要求。\n"
-            "2. tier_2（普通事务通知/待办）：压缩为严格的单行客观指令 `[截止时间 / 无硬死线] | [最小动作指令] | [来源群与发送人] | [附件或核对线索]`（无文件则写无）。\n"
+            "2. tier_2（普通事务通知/待办）：输出结构化字段——category 取值为 \"todo\"（近期必做/重要通知）、\"optional\"（自愿/参考）或 \"expired\"（已过时间）；deadline 填具体截止时间（无截止填 \"\"）；action 写一句话纯客观动作指令（禁止在 action 里重复写群名、发送人或「无附件」）；attachment 仅在有文件/图片/视频/链接/压缩包时填写，无附件填 \"\"。\n"
             "3. dropped_ids（纯噪音水群）：如'收到'、'谢谢老师'、拍一拍、寒暄祝福、表情包闲聊等无实质任务信息消息的 id 列表。\n"
             "重要判别与覆盖性硬规则：\n"
-            "- 时间感知与已过期降级：请严格对照输入中的「当前汇总时间」判断每条通知的时效。若某活动或截止时间明显早于当前汇总时间且无事后补交或追责风险，严禁放入 tier_3，请降级放到 tier_2 末尾并注明「（已过时间）」，若已无任何后续动作价值则可直接放入 dropped_ids；仅当逾期仍有追责/违纪/需尽快补办时保留高优。\n"
-            "- 必做优先与可选区分：在 tier_2 中，务必将「全员必做 / 涉及考试、学分、成绩、填表、提交材料或证件」的硬性待办排在前面；将「自愿参加 / 有需要可去 / 纯参考」的软性通知排在后面并在动作中注明「（可选）」。\n"
+            "- 时间感知与已过期降级：请严格对照输入中的「当前汇总时间」判断每条通知的时效。若某活动或截止时间明显早于当前汇总时间且无事后补交或追责风险，严禁放入 tier_3，请放入 tier_2 且设 category=\"expired\"；仅当逾期仍有追责/违纪/需尽快补办时保留高优。\n"
+            "- 必做优先与可选区分：在 tier_2 中，将「全员必做 / 涉及考试、学分、成绩、填表、提交材料或证件」的硬性待办设 category=\"todo\" 排在前面；将「自愿参加 / 有需要可去 / 纯参考」的软性通知设 category=\"optional\" 排在后面（可在 action 开头加「（可选）」）。\n"
             "- 输入的每一条消息 id 必须且只能出现在 tier_3、tier_2（含 merged_ids）或 dropped_ids 三者之一中，严禁遗漏、严禁重复、严禁捏造不存在的 id。\n"
             "- 群聊中常有人滥用 @所有人（at_all=true），@所有人 与普通消息同等看待，仅看正文客观内容：若只是寒暄/废话/无明确动作，照常放入 dropped_ids；若确有事务待办，按客观程度放入 tier_2 或 tier_3。\n"
             "- 同群同一发送人对同一件事的连续补充或更正，请合并成 1 条放在 tier_2（或 tier_3），并在该条目里附上 `\"merged_ids\": [相关id列表]`，不要拆成两条重复待办！\n"
@@ -1672,7 +1771,7 @@ def run_daily_digest(force: bool = False) -> dict[str, Any]:
             "必须只输出严格 JSON 对象，格式如下：\n"
             "{\n"
             '  "tier_3": [{"id": 1, "merged_ids": [1], "group_name": "...", "sender": "...", "deadline": "...", "action": "...", "attachment": "...", "summary": "..."}],\n'
-            '  "tier_2": [{"id": 2, "merged_ids": [2, 3], "group_name": "...", "sender": "...", "deadline": "...", "action": "...", "attachment": "...", "line": "[截止时间] | [具体动作] | [来源群与发送人] | [文件/链接]"}],\n'
+            '  "tier_2": [{"id": 2, "merged_ids": [2, 3], "category": "todo", "group_name": "...", "sender": "...", "deadline": "2026-12-11 08:00", "action": "一句客观动作指令", "attachment": ""}],\n'
             '  "dropped_ids": [4, 5]\n'
             "}"
         )
